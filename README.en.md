@@ -8,6 +8,8 @@
 
 X88000M is a macOS / Windows port of `X88000`, the PC-8801 emulator by Manuke.
 
+X88000M is being developed with the permission of Mr Manuke. We would like to express our gratitude to him for kindly granting us permission to proceed with development.
+
 <p align="center">
   <a href="https://github.com/bubio/X88000M/releases/latest">
     <img src="https://img.shields.io/github/v/release/bubio/X88000M" alt="Latest Release">

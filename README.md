@@ -6,7 +6,9 @@
   <img src="docs/AppIcon.png" alt="X88000M" width="128" height="128">
 </p>
 
-X88000M は、Manuke 氏による PC-8801 エミュレータ `X88000` をベースにした macOS / Windows 向け移植版です。
+X88000M は、Manuke 氏による PC-8801 エミュレータ `X88000` をベースにした macOS / Linux / Windows 向け移植版です。
+
+X88000M　は、Manuke　氏に許可をいただき開発しています。開発許可を快諾していただき感謝いたします。
 
 <p align="center">
   <a href="https://github.com/bubio/X88000M/releases/latest">
