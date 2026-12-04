@@ -252,7 +252,7 @@ int CZ80::ExecuteOneOpCode() {
 }
 
 Z80TEMPLATE_EXPLICIT_SP
-int CZ80::ExecuteMultiOpCode(int nOpCodeCount) {
+int CZ80::ExecuteMultiOpCode(int nOpCodeCount, void (*pInstructionComplete)(int)) {
 #ifdef Z80CFG_USE_TEMPLATE
 	m_nExecClock = 0;
 	int nCount = 0;
@@ -272,6 +272,9 @@ int CZ80::ExecuteMultiOpCode(int nOpCodeCount) {
 			} while (CZ80Executor2::m_nOpCode >= 0);
 		}
 		m_nProgressClock = m_nExecClock;
+		if (pInstructionComplete != NULL) {
+			pInstructionComplete(m_nProgressClock);
+		}
 	} while (++nCount < nOpCodeCount);
 	m_nProgressClock = 0;
 	return m_nExecClock;
@@ -286,6 +289,9 @@ int CZ80::ExecuteMultiOpCode(int nOpCodeCount) {
 			nClock += z80Executor.ExecuteOneOpCode();
 		}
 		m_nProgressClock = nClock;
+		if (pInstructionComplete != NULL) {
+			pInstructionComplete(m_nProgressClock);
+		}
 	} while (++nCount < nOpCodeCount);
 	m_nProgressClock = 0;
 	return nClock;

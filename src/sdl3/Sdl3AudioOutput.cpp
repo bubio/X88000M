@@ -5,7 +5,6 @@
 
 #include <math.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 
 namespace {
@@ -17,44 +16,11 @@ int ClampInt(int n, int nMin, int nMax)
 	return n;
 }
 
-	float ReadEnvFloat(const char* pszName, float fDefault,
-		float fMin, float fMax)
-	{
-		const char* psz = getenv(pszName);
-		if ((psz == NULL) || (*psz == '\0')) {
-			return fDefault;
-		}
-		float f = (float)atof(psz);
-		if ((f < fMin) || (f > fMax)) {
-			return fDefault;
-		}
-		return f;
-	}
-
-	float GetMasterVolumeMaxGain()
-	{
-		static int s_checked = 0;
-		static float s_gain = 2.0f;
-		if (!s_checked) {
-			s_checked = 1;
-			s_gain = ReadEnvFloat("X88_MASTER_VOLUME_MAX_GAIN", 2.0f,
-				0.1f, 8.0f);
-		}
-		return s_gain;
-	}
-
-	// Convert an integer 0..100 volume to a linear gain. The SDL frontend's
-	// old mapping made 100 == 1.0, which left X88000M noticeably quieter
-	// than Bubilator at maximum volume. Keep 50 around unity and let 100
-	// reach the calibrated max gain.
-	float VolumeToGain(int nVolume)
-	{
-		if (nVolume <= 0) return 0.0f;
-		float fGain = ((float)nVolume / 50.0f);
-		float fMaxGain = GetMasterVolumeMaxGain();
-		if (fGain > fMaxGain) return fMaxGain;
-		return fGain;
-	}
+// Volume 50 is unity gain and 100 is the calibrated maximum of 2.0.
+float VolumeToGain(int nVolume)
+{
+	return (float)ClampInt(nVolume, 0, 100) / 50.0f;
+}
 
 } // namespace
 
@@ -397,7 +363,7 @@ void CSdl3AudioOutput::Synthesize(int16_t* pBuf, int nFrames)
 
 		// Mix in OPN (YM2203) samples from the ring buffer if any are
 		// available for this frame. The OPN buffer is already mastered
-		// to int16 by PC88Opna::Generate(), so we just add and clip.
+		// to int16 by the OPNA mixer, so we just add and clip.
 		float fMixL = fMix;
 		float fMixR = fMix;
 		if (nFrame < nOpnAvail) {

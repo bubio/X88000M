@@ -450,7 +450,8 @@ public:
 	Z80STATIC void Exec_FD_CB_X(uint8_t& btExtra, uint8_t& btX, uint8_t btD);
 #endif // Z80CFG_USE_TEMPLATE
 	Z80STATIC int ExecuteOneOpCode();
-	Z80STATIC int ExecuteMultiOpCode(int nOpCodeCount);
+	Z80STATIC int ExecuteMultiOpCode(int nOpCodeCount,
+		void (*pInstructionComplete)(int) = NULL);
 
 // dis-assemble
 public:

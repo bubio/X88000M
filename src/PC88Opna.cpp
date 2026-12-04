@@ -10,6 +10,7 @@
 
 #include "PC88Opna.h"
 
+#include <cmath>
 #include <math.h>
 
 ////////////////////////////////////////////////////////////
@@ -62,11 +63,11 @@ int CPC88Opna::m_nTimerAValue;
 
 // timer A counter
 
-int CPC88Opna::m_nTimerACounter;
+int64_t CPC88Opna::m_nTimerACounterX2;
 
 // timer A counter max value
 
-int CPC88Opna::m_nTimerACounterMax;
+int CPC88Opna::m_nTimerACounterMaxX2;
 
 // timer B active
 
@@ -82,11 +83,11 @@ int CPC88Opna::m_nTimerBValue;
 
 // timer B counter
 
-int CPC88Opna::m_nTimerBCounter;
+int64_t CPC88Opna::m_nTimerBCounterX2;
 
 // timer B counter max value
 
-int CPC88Opna::m_nTimerBCounterMax;
+int CPC88Opna::m_nTimerBCounterMaxX2;
 
 // OPNA interrupt requested
 
@@ -111,18 +112,12 @@ CPC88Opna::SystemFileOpenCallback CPC88Opna::m_pSystemFileOpenCallback;
 
 int CPC88Opna::m_nSampleRate;
 
-// Cycles per output sample (8.8 fixed point)
-
-int CPC88Opna::m_nCyclesPerSampleX256;
-
-// Sample accumulator (8.8 fixed point)
-
-int CPC88Opna::m_nSampleAccumX256;
+int64_t CPC88Opna::m_nSampleClockPhase;
+int64_t CPC88Opna::m_nFmClockPhase;
 
 // Sample output callback
 
 CPC88Opna::SampleOutputCallback CPC88Opna::m_pSampleOutputCallback;
-long long CPC88Opna::m_nRenderedFrames;
 bool CPC88Opna::m_bFmMute  = false;
 bool CPC88Opna::m_bSsgMute = false;
 bool CPC88Opna::m_bInternalOpnMute = false;
@@ -158,24 +153,18 @@ CPC88Opna::SSsgState CPC88Opna::m_ssgExpansionOpna;
 // ----- FM (YM2203) state -----
 
 CPC88Opna::SFmChannel CPC88Opna::m_aFmCh[CPC88Opna::FM_CHANNEL_COUNT];
-bool                  CPC88Opna::m_bFmCh3SpecialMode;
-bool                  CPC88Opna::m_bCsmKeyState;
 uint8_t               CPC88Opna::m_abtFmFnumLatch[CPC88Opna::FM_CHANNEL_COUNT];
 uint8_t               CPC88Opna::m_abtFmCh3FnumLatch[CPC88Opna::FM_CHANNEL_COUNT][3];
-int                   CPC88Opna::m_nFmTicksPerSampleX16;
-int                   CPC88Opna::m_nFmPhaseScaleX16;
+int64_t               CPC88Opna::m_nFmResamplePhase;
+int                   CPC88Opna::m_anFmResamplePrevious[2];
+int                   CPC88Opna::m_anFmResampleCurrent[2];
 
-// Diagnostic counters (file-scope, not class members so they don't
-// require header changes for a debug aid). Incremented from
-// WriteData() and OnFmRegisterWrite() to verify that the I/O port
-// dispatch is reaching FM-relevant addresses.
-int g_nFmTotalWrites = 0;
-int g_nOpnTotalWrites = 0;
 int                   CPC88Opna::m_anFmSinTable[CPC88Opna::FM_SIN_TABLE_SIZE];
 int                   CPC88Opna::m_anFmExpTable[CPC88Opna::FM_EXP_TABLE_SIZE];
 int                   CPC88Opna::m_anFmEnvRateTable[CPC88Opna::FM_ENV_RATE_TABLE_SIZE];
 int                   CPC88Opna::m_anFmLfoSinTable[CPC88Opna::FM_LFO_TABLE_SIZE];
 int                   CPC88Opna::m_anFmDetunePhaseInc[CPC88Opna::FM_DT_BLOCKS][CPC88Opna::FM_DT_NOTES][CPC88Opna::FM_DT_FDS];
+uint8_t               CPC88Opna::m_btOpnaModeIrq = 0x1F;
 uint8_t               CPC88Opna::m_btOpnaLfoControl = 0;
 uint32_t              CPC88Opna::m_nOpnaLfoPhase = 0;
 uint32_t              CPC88Opna::m_nOpnaLfoPhaseInc = 0;
@@ -193,11 +182,9 @@ uint8_t CPC88Opna::m_abtAdpcmRegisters[0x11];
 // FD=0 column is always zero (no detune). The DT register field's
 // bit 2 (sign) is applied separately at runtime.
 //
-// At runtime UpdateFmTickRate() converts these milli-Hz values into
-// per-output-sample phase increment offsets, scaling for the active
-// master clock and sample rate. (At master clocks other than 8 MHz
-// the chip's phase generator produces correspondingly different Hz
-// offsets, so the manual values must be scaled by master/8e6.)
+// At runtime UpdateFmTickRate() converts these values into phase offsets
+// per output sample at the nominal FM synthesis clock. The internal
+// YM2203 clock correction is applied together with the F-Number.
 static const short s_anFmDetuneMilliHz[CPC88Opna::FM_DT_BLOCKS]
                                        [CPC88Opna::FM_DT_NOTES]
                                        [CPC88Opna::FM_DT_FDS] = {
@@ -227,110 +214,12 @@ static const short s_anFmDetuneMilliHz[CPC88Opna::FM_DT_BLOCKS]
 	  {0, 423, 846,1164},  {0, 423, 846,1164} },
 };
 
-static double ReadEnvDouble(const char* pszName, double dDefault,
-	double dMin, double dMax)
-{
-	const char* psz = getenv(pszName);
-	if ((psz == NULL) || (*psz == '\0')) {
-		return dDefault;
-	}
-	double d = atof(psz);
-	if ((d < dMin) || (d > dMax)) {
-		return dDefault;
-	}
-	return d;
-}
-
-static int ScaleSignedInt(int nValue, double dScale) {
-	double d = (double)nValue * dScale;
-	if (d >= 0.0) {
-		return (int)(d + 0.5);
-	}
-	return (int)(d - 0.5);
-}
-
-static double GetFmModScaleForAlgo(int nAlgo) {
-	static int s_checked = 0;
-	static double s_scale = 1.0;
-	static double s_algoScale[8] = {
-		1.0, 1.0, 0.95, 1.0, 1.0, 1.0, 1.0, 1.0
-	};
-	if (!s_checked) {
-		s_checked = 1;
-		s_scale = ReadEnvDouble("X88_FM_MOD_SCALE", 1.0, 0.05, 8.0);
-		char szName[32];
-		for (int n = 0; n < 8; n++) {
-			snprintf(szName, sizeof(szName), "X88_FM_MOD_SCALE_ALGO%d", n);
-			s_algoScale[n] = ReadEnvDouble(szName, s_algoScale[n],
-				0.05, 8.0);
-		}
-	}
-	if ((nAlgo < 0) || (nAlgo >= 8)) {
-		return s_scale;
-	}
-	return s_scale * s_algoScale[nAlgo];
-}
-
-static int ScaleFmModInput(int nModulation, int nAlgo) {
-	return ScaleSignedInt(nModulation, GetFmModScaleForAlgo(nAlgo));
-}
-
-static int ScaleFmFeedbackInput(int nFeedback) {
-	static int s_checked = 0;
-	static double s_scale = 1.0;
-	if (!s_checked) {
-		s_checked = 1;
-		s_scale = ReadEnvDouble("X88_FM_FB_SCALE", 1.0, 0.05, 8.0);
-	}
-	return ScaleSignedInt(nFeedback, s_scale);
-}
-
-static bool ReadEnvBool(const char* pszName, bool bDefault) {
-	const char* psz = getenv(pszName);
-	if ((psz == NULL) || (*psz == '\0')) {
-		return bDefault;
-	}
-	return (*psz != '0') && (*psz != 'n') && (*psz != 'N') &&
-		(*psz != 'f') && (*psz != 'F');
-}
-
-static bool ShouldResetFmPhaseOnKeyOn() {
-	static int s_checked = 0;
-	static bool s_enabled = true;
-	if (!s_checked) {
-		s_checked = 1;
-		s_enabled = ReadEnvBool("X88_FM_PHASE_RESET_ON_KEY", true);
-	}
-	return s_enabled;
-}
-
-static bool ShouldRetriggerFmOnKeyWrite() {
-	static int s_checked = 0;
-	static bool s_enabled = false;
-	if (!s_checked) {
-		s_checked = 1;
-		s_enabled = ReadEnvBool("X88_FM_RETRIGGER_ON_KEY_WRITE", false);
-	}
-	return s_enabled;
-}
-
-static int ScaleFmEnvRateInc(int nInc, const char* pszEnvName,
-	double dDefault)
-{
-	double dScale = ReadEnvDouble(pszEnvName, dDefault, 0.000001, 16.0);
-	double d = (double)nInc * dScale;
-	if (d < 1.0) return 1;
-	return (int)(d + 0.5);
-}
-
-static double GetFmPercussiveDecayScale(int nAlgo, int nFb)
-{
-	if ((nAlgo == 4) && (nFb >= 7)) {
-		return ReadEnvDouble("X88_FM_PERC_DECAY_RATE_SCALE", 1.5,
-			0.000001, 16.0);
-	}
-	return 1.0;
-}
+constexpr double kOpnMixGain = 2.0;
+constexpr double kOpnaMixGain = 1.6;
+constexpr double kOpnaLfoPitchScale = 0.7;
+constexpr double kAdpcmMixGain = 1.55;
+constexpr double kRhythmMixGain = 1.4;
+constexpr int kAdpcmDeclickSamples = 32;
 
 static int ScaleAudioSample(int nSample, double dScale) {
 	double d = (double)nSample * dScale;
@@ -340,99 +229,11 @@ static int ScaleAudioSample(int nSample, double dScale) {
 	return (int)(d - 0.5);
 }
 
-static double GetSsgMixScale() {
-	static int s_checked = 0;
-	static double s_scale = 1.0;
-	if (!s_checked) {
-		s_checked = 1;
-		s_scale = ReadEnvDouble("X88_SSG_MIX_SCALE", 1.0, 0.0, 4.0);
-	}
-	return s_scale;
-}
-
-static double GetFmMixScale() {
-	static int s_checked = 0;
-	static double s_scale = 1.6;
-	if (!s_checked) {
-		s_checked = 1;
-		s_scale = ReadEnvDouble("X88_FM_MIX_SCALE", 1.6, 0.0, 4.0);
-	}
-	return s_scale;
-}
-
-static double GetFmLfoPmScale() {
-	static int s_checked = 0;
-	static double s_scale = 0.7;
-	if (!s_checked) {
-		s_checked = 1;
-		s_scale = ReadEnvDouble("X88_FM_LFO_PM_SCALE", 0.7, 0.0, 2.0);
-	}
-	return s_scale;
-}
-
-static double GetAdpcmMixScale() {
-	static int s_checked = 0;
-	static double s_scale = 1.4;
-	if (!s_checked) {
-		s_checked = 1;
-		s_scale = ReadEnvDouble("X88_ADPCM_MIX_SCALE", 1.4, 0.0, 4.0);
-	}
-	return s_scale;
-}
-
-static double GetRhythmMixScale() {
-	static int s_checked = 0;
-	static double s_scale = 1.4;
-	if (!s_checked) {
-		s_checked = 1;
-		s_scale = ReadEnvDouble("X88_RHYTHM_MIX_SCALE", 1.4, 0.0, 4.0);
-	}
-	return s_scale;
-}
-
-static int GetAdpcmInterruptMask() {
-	static int s_checked = 0;
-	static int s_mask = 0x04;
-	if (!s_checked) {
-		s_checked = 1;
-		const char* p = getenv("X88_ADPCM_IRQ");
-		if ((p != NULL) && ((*p == '\0') || (*p == '0'))) {
-			s_mask = 0;
-		} else if (p != NULL) {
-			if ((strcmp(p, "full") == 0) || (strcmp(p, "FULL") == 0) ||
-				(strcmp(p, "all") == 0) || (strcmp(p, "ALL") == 0) ||
-				(strcmp(p, "brdy") == 0) || (strcmp(p, "BRDY") == 0))
-			{
-				s_mask = 0x04 | 0x08 | 0x10;
-			} else if ((strcmp(p, "eos") == 0) || (strcmp(p, "EOS") == 0) ||
-				(strcmp(p, "1") == 0))
-			{
-				s_mask = 0x04;
-			}
-		}
-	}
-	return s_mask;
-}
-
-static int GetAdpcmDeclickSamples() {
-	static int s_checked = 0;
-	static int s_samples = 32;
-	if (!s_checked) {
-		s_checked = 1;
-		s_samples = (int)ReadEnvDouble("X88_ADPCM_DECLICK_SAMPLES", 32.0, 0.0, 512.0);
-	}
-	return s_samples;
-}
-
 static double RhythmTotalLevelToScale(int nLevel) {
-	if (nLevel <= 0) return 0.0;
-	if (nLevel >= 63) return 1.0;
 	return pow(10.0, ((double)nLevel - 63.0) * 0.75 / 20.0);
 }
 
 static double RhythmInstrumentLevelToScale(int nLevel) {
-	if (nLevel <= 0) return 0.0;
-	if (nLevel >= 31) return 1.0;
 	return pow(10.0, ((double)nLevel - 31.0) * 0.75 / 20.0);
 }
 
@@ -491,13 +292,14 @@ void CPC88Opna::Reset() {
 	m_nSoundBoard2Address = 0;
 	m_nSoundBoard2AddressUpper = 0;
 	m_bSoundBoard2InterruptMask = false;
+	m_btOpnaModeIrq = 0x1F;
 	m_nWritePage = 0;
 	m_nWriteChannelBase = INTERNAL_FM_CHANNEL_BASE;
 	m_nCh3Mode = 0;
 	m_nPreScalerFM = 6;
 	m_nPreScalerPSG = 4;
-	ResetTimerState(m_timerInternalOpn);
-	ResetTimerState(m_timerExpansionOpna);
+	ResetTimerState(m_timerInternalOpn, false);
+	ResetTimerState(m_timerExpansionOpna, true);
 	LoadTimerState(m_timerInternalOpn);
 	m_bOpnaInterruptRequest = false;
 	// Phase C synthesis state.
@@ -508,14 +310,6 @@ void CPC88Opna::Reset() {
 	for (int n = 0; n < 0x11; n++) {
 		m_abtAdpcmRegisters[n] = 0;
 	}
-	// SSG mixer reset state per YM2149 datasheet: $07 = $FF
-	// (= every channel's tone and noise both disabled, I/O ports as
-	// outputs). Match m_btSsgMixer below so the mirror and the
-	// dedicated runtime variable agree from the very first sample.
-	m_abtRegisters[0x07] = 0xFF;
-	m_nSampleAccumX256 = 0;
-	m_nRenderedFrames = 0;
-	// Recompute cycles-per-sample because m_nBaseClock may have changed.
 	if (m_nSampleRate > 0) {
 		SetSampleRate(m_nSampleRate);
 	}
@@ -547,18 +341,16 @@ void CPC88Opna::LoadTimerState(const STimerState& state) {
 	m_bTimerAAcvive = state.bTimerAActive;
 	m_bTimerASetFlag = state.bTimerASetFlag;
 	m_nTimerAValue = state.nTimerAValue;
-	m_nTimerACounter = state.nTimerACounter;
-	m_nTimerACounterMax = state.nTimerACounterMax;
+	m_nTimerACounterX2 = state.nTimerACounterX2;
+	m_nTimerACounterMaxX2 = state.nTimerACounterMaxX2;
 	m_bTimerBAcvive = state.bTimerBActive;
 	m_bTimerBSetFlag = state.bTimerBSetFlag;
 	m_nTimerBValue = state.nTimerBValue;
-	m_nTimerBCounter = state.nTimerBCounter;
-	m_nTimerBCounterMax = state.nTimerBCounterMax;
+	m_nTimerBCounterX2 = state.nTimerBCounterX2;
+	m_nTimerBCounterMaxX2 = state.nTimerBCounterMaxX2;
 	m_nPreScalerFM = state.nPreScalerFM;
 	m_nPreScalerPSG = state.nPreScalerPSG;
 	m_nCh3Mode = state.nCh3Mode;
-	m_bFmCh3SpecialMode = state.bFmCh3SpecialMode;
-	m_bCsmKeyState = state.bCsmKeyState;
 }
 
 void CPC88Opna::SaveTimerState(STimerState& state) {
@@ -566,54 +358,70 @@ void CPC88Opna::SaveTimerState(STimerState& state) {
 	state.bTimerAActive = m_bTimerAAcvive;
 	state.bTimerASetFlag = m_bTimerASetFlag;
 	state.nTimerAValue = m_nTimerAValue;
-	state.nTimerACounter = m_nTimerACounter;
-	state.nTimerACounterMax = m_nTimerACounterMax;
+	state.nTimerACounterX2 = m_nTimerACounterX2;
+	state.nTimerACounterMaxX2 = m_nTimerACounterMaxX2;
 	state.bTimerBActive = m_bTimerBAcvive;
 	state.bTimerBSetFlag = m_bTimerBSetFlag;
 	state.nTimerBValue = m_nTimerBValue;
-	state.nTimerBCounter = m_nTimerBCounter;
-	state.nTimerBCounterMax = m_nTimerBCounterMax;
+	state.nTimerBCounterX2 = m_nTimerBCounterX2;
+	state.nTimerBCounterMaxX2 = m_nTimerBCounterMaxX2;
 	state.nPreScalerFM = m_nPreScalerFM;
 	state.nPreScalerPSG = m_nPreScalerPSG;
 	state.nCh3Mode = m_nCh3Mode;
-	state.bFmCh3SpecialMode = m_bFmCh3SpecialMode;
-	state.bCsmKeyState = m_bCsmKeyState;
 }
 
-void CPC88Opna::ResetTimerState(STimerState& state) {
+void CPC88Opna::ResetTimerState(STimerState& state, bool bExpansion) {
 	state.btStatus = 0;
+	state.nBusyClocks = 0;
+	state.nCsmKeyOffClocksX2 = 0;
+	state.bCsmAttackPending = false;
 	state.bTimerAActive = false;
 	state.bTimerASetFlag = false;
 	state.nTimerAValue = 0;
-	state.nTimerACounterMax = 12 * 1024 * m_nPreScalerFM * (m_nBaseClock / 4);
-	state.nTimerACounter = state.nTimerACounterMax;
+	state.nTimerACounterMaxX2 = (1 << 10) * TimerATickCpuClocksX2(bExpansion);
+	state.nTimerACounterX2 = state.nTimerACounterMaxX2;
 	state.bTimerBActive = false;
 	state.bTimerBSetFlag = false;
 	state.nTimerBValue = 0;
-	state.nTimerBCounterMax = 192 * 256 * m_nPreScalerFM * (m_nBaseClock / 4);
-	state.nTimerBCounter = state.nTimerBCounterMax;
+	state.nTimerBCounterMaxX2 = (1 << 8) * TimerBTickCpuClocksX2(bExpansion);
+	state.nTimerBCounterX2 = state.nTimerBCounterMaxX2;
 	state.nPreScalerFM = m_nPreScalerFM;
 	state.nPreScalerPSG = m_nPreScalerPSG;
 	state.nCh3Mode = 0;
-	state.bFmCh3SpecialMode = false;
-	state.bCsmKeyState = false;
 }
 
 void CPC88Opna::AdvanceTimerState(STimerState& state, int nClock,
 	bool bExpansion)
 {
-	LoadTimerState(state);
-	if (m_bTimerAAcvive) {
-		if ((m_nTimerACounter -= nClock) <= 0) {
-			TimerAOverFlow(bExpansion);
+	state.nBusyClocks = (std::max)(0, state.nBusyClocks - nClock);
+	const int64_t nClockX2 = nClock * 2LL;
+	const int nChannelBase = bExpansion? EXPANSION_FM_CHANNEL_BASE:
+		INTERNAL_FM_CHANNEL_BASE;
+	if (state.nCsmKeyOffClocksX2 > 0) {
+		state.nCsmKeyOffClocksX2 =
+			(int)std::max<int64_t>(0, state.nCsmKeyOffClocksX2 - nClockX2);
+		if (state.nCsmKeyOffClocksX2 == 0 && !state.bCsmAttackPending) {
+			OnCsmKeyRelease(nChannelBase);
 		}
 	}
-	if (m_bTimerBAcvive) {
-		if ((m_nTimerBCounter -= nClock) <= 0) {
-			TimerBOverFlow(bExpansion);
+	LoadTimerState(state);
+	const uint8_t btPreviousStatus = m_btStatus;
+	if (m_bTimerAAcvive && (m_nTimerACounterX2 -= nClockX2) <= 0) {
+		TimerAOverFlow(bExpansion);
+		if (m_nCh3Mode & 0x02) {
+			// Keep the CSM gate open for one FM period after the last overflow.
+			const int nPulseX2 = TimerATickCpuClocksX2(bExpansion);
+			const int64_t nSinceOverflowX2 = m_nTimerACounterMaxX2 - m_nTimerACounterX2;
+			state.nCsmKeyOffClocksX2 = (int)std::max<int64_t>(0, nPulseX2 - nSinceOverflowX2);
+			OnCsmKeyTrigger(nChannelBase);
+			state.bCsmAttackPending = true;
 		}
+	}
+	if (m_bTimerBAcvive && (m_nTimerBCounterX2 -= nClockX2) <= 0) {
+		TimerBOverFlow(bExpansion);
 	}
 	SaveTimerState(state);
+	if (m_btStatus != btPreviousStatus) RefreshInterruptRequest();
 }
 
 void CPC88Opna::WriteTimerDeviceRegister(bool bExpansion, int nAddress,
@@ -624,21 +432,21 @@ void CPC88Opna::WriteTimerDeviceRegister(bool bExpansion, int nAddress,
 	switch (nAddress) {
 	case 0x24:
 		m_nTimerAValue = (m_nTimerAValue & 0x0003) | (btData << 2);
-		SetTimerACounterMax();
+		SetTimerACounterMax(bExpansion);
 		break;
 	case 0x25:
 		m_nTimerAValue = (m_nTimerAValue & 0x03FC) | (btData & 0x03);
-		SetTimerACounterMax();
+		SetTimerACounterMax(bExpansion);
 		break;
 	case 0x26:
 		m_nTimerBValue = btData;
-		SetTimerBCounterMax();
+		SetTimerBCounterMax(bExpansion);
 		break;
 	case 0x27:
 		if ((btData & 0x01) != 0) {
 			if (!m_bTimerAAcvive) {
 				m_bTimerAAcvive = true;
-				m_nTimerACounter = m_nTimerACounterMax;
+				m_nTimerACounterX2 = m_nTimerACounterMaxX2;
 			}
 		} else {
 			m_bTimerAAcvive = false;
@@ -646,7 +454,7 @@ void CPC88Opna::WriteTimerDeviceRegister(bool bExpansion, int nAddress,
 		if ((btData & 0x02) != 0) {
 			if (!m_bTimerBAcvive) {
 				m_bTimerBAcvive = true;
-				m_nTimerBCounter = m_nTimerBCounterMax;
+				m_nTimerBCounterX2 = m_nTimerBCounterMaxX2;
 			}
 		} else {
 			m_bTimerBAcvive = false;
@@ -661,8 +469,15 @@ void CPC88Opna::WriteTimerDeviceRegister(bool bExpansion, int nAddress,
 		}
 		{
 			int nNewMode = (btData >> 6) & 0x03;
-			if ((nNewMode & 0x02) == 0) {
-				m_bCsmKeyState = false;
+			if ((nNewMode & 0x02) == 0 &&
+				(state.nCsmKeyOffClocksX2 > 0 || state.bCsmAttackPending))
+			{
+				state.nCsmKeyOffClocksX2 = 0;
+				// A pulse that already started still needs one FM synthesis step.
+				if (!state.bCsmAttackPending) {
+					OnCsmKeyRelease(bExpansion? EXPANSION_FM_CHANNEL_BASE:
+						INTERNAL_FM_CHANNEL_BASE);
+				}
 			}
 			m_nCh3Mode = nNewMode;
 			int nSpecialCh = (bExpansion? EXPANSION_FM_CHANNEL_BASE:
@@ -671,17 +486,7 @@ void CPC88Opna::WriteTimerDeviceRegister(bool bExpansion, int nAddress,
 				m_aFmCh[nSpecialCh].nSpecialMode = nNewMode;
 				RecomputeFmChannelPhaseIncs(nSpecialCh);
 			}
-			if (bExpansion) {
-				int nUpperSpecialCh = EXPANSION_FM_CHANNEL_BASE + 5;
-				if ((nUpperSpecialCh >= 0) &&
-					(nUpperSpecialCh < FM_CHANNEL_COUNT))
-				{
-					m_aFmCh[nUpperSpecialCh].nSpecialMode = nNewMode;
-					RecomputeFmChannelPhaseIncs(nUpperSpecialCh);
-				}
-			}
 		}
-		m_bFmCh3SpecialMode = (m_nCh3Mode != 0);
 		break;
 	}
 	SaveTimerState(state);
@@ -748,7 +553,8 @@ void CPC88Opna::ResetSsgState(SSsgState& state) {
 	state.nEnvLevel = 0;
 	state.nEnvDir = -1;
 	state.bEnvHolding = true;
-	state.btMixer = 0xFF;
+	// Match the cleared $07 mirror, with both I/O ports in input mode.
+	state.btMixer = 0;
 }
 
 void CPC88Opna::CopyLowerRegisters(uint8_t* pDst, const uint8_t* pSrc) {
@@ -770,7 +576,7 @@ void CPC88Opna::WriteSsgDeviceRegister(bool bExpansion, int nAddress,
 	CopyLowerRegisters(m_abtRegisters, pRegs);
 	m_abtRegisters[nAddress & 0x0F] = btData;
 	LoadTimerState(bExpansion? m_timerExpansionOpna: m_timerInternalOpn);
-	UpdateSsgTickRate();
+	UpdateSsgTickRate(bExpansion);
 	LoadSsgState(bExpansion? m_ssgExpansionOpna: m_ssgInternalOpn);
 	OnSsgRegisterWrite(nAddress, btData);
 	SaveSsgState(bExpansion? m_ssgExpansionOpna: m_ssgInternalOpn);
@@ -785,7 +591,7 @@ int CPC88Opna::RenderSsgDevice(bool bExpansion) {
 		m_abtSoundBoard2Registers: m_abtRegisters;
 	CopyLowerRegisters(m_abtRegisters, pRegs);
 	LoadTimerState(bExpansion? m_timerExpansionOpna: m_timerInternalOpn);
-	UpdateSsgTickRate();
+	UpdateSsgTickRate(bExpansion);
 	LoadSsgState(bExpansion? m_ssgExpansionOpna: m_ssgInternalOpn);
 	m_nSsgTickAccumX16 += m_nSsgTicksPerSampleX16;
 	while (m_nSsgTickAccumX16 >= (1 << 16)) {
@@ -805,70 +611,80 @@ int CPC88Opna::RenderSsgDevice(bool bExpansion) {
 // timer A overflow
 
 void CPC88Opna::TimerAOverFlow(bool bExpansion) {
-	if (m_bTimerASetFlag) {
-		bool bMasked = bExpansion && ((m_adpcm.btFlagControl & 0x01) != 0);
-		if (!bMasked && ((m_btStatus & 0x01) == 0)) {
-			UpdateInterruptRequest(true);
-		}
-		if (!bMasked) {
-			m_btStatus |= 0x01;
-		}
-	}
-	// CH3 mode D7 = CSM: every Timer A overflow forces a
-	// key-on retrigger on all four operators of CH3 regardless of
-	// their current $28 key state. This is what drives speech-style
-	// formant synthesis (Sorcerian opening, Xanadu II demo, etc.).
-	if ((m_nCh3Mode & 0x02) != 0) {
-		OnCsmKeyTrigger(bExpansion? EXPANSION_FM_CHANNEL_BASE:
-			INTERNAL_FM_CHANNEL_BASE);
+	if (m_bTimerASetFlag &&
+		(!bExpansion || (m_adpcm.btFlagControl & 0x01) == 0))
+	{
+		m_btStatus |= 0x01;
 	}
 	do {
-		m_nTimerACounter += m_nTimerACounterMax;
-	} while (m_nTimerACounter <= 0);
+		m_nTimerACounterX2 += m_nTimerACounterMaxX2;
+	} while (m_nTimerACounterX2 <= 0);
 }
 
 // timer B overflow
 
 void CPC88Opna::TimerBOverFlow(bool bExpansion) {
-	if (m_bTimerBSetFlag) {
-		bool bMasked = bExpansion && ((m_adpcm.btFlagControl & 0x02) != 0);
-		if (!bMasked && ((m_btStatus & 0x02) == 0)) {
-			UpdateInterruptRequest(true);
-		}
-		if (!bMasked) {
-			m_btStatus |= 0x02;
-		}
+	if (m_bTimerBSetFlag &&
+		(!bExpansion || (m_adpcm.btFlagControl & 0x02) == 0))
+	{
+		m_btStatus |= 0x02;
 	}
 	do {
-		m_nTimerBCounter += m_nTimerBCounterMax;
-	} while (m_nTimerBCounter <= 0);
+		m_nTimerBCounterX2 += m_nTimerBCounterMaxX2;
+	} while (m_nTimerBCounterX2 <= 0);
 }
 
-// set timer A counter max value
-
-void CPC88Opna::SetTimerACounterMax() {
-	m_nTimerACounterMax = 12*(1024-m_nTimerAValue)*m_nPreScalerFM*
-		(m_nBaseClock/4);
+static int OpnMasterClockMhz(bool bExpansion) {
+	return bExpansion? 8: 4;
 }
 
-// set timer B counter max value
+int CPC88Opna::TimerATickCpuClocksX2(bool bExpansion) {
+	// Use one prescaled FM frame per Timer A tick in the PC-88 model.
+	// The OPNA manual's 72 master clocks at the default prescaler
+	// halve The Scheme's observed driver interval in OPNA mode.
+	const int nChannels = bExpansion? OPNA_FM_CHANNEL_COUNT: OPN_FM_CHANNEL_COUNT;
+	const int nSlots = nChannels * FM_OP_PER_CHANNEL;
+	return 2 * nSlots * m_nPreScalerFM * m_nBaseClock / OpnMasterClockMhz(bExpansion);
+}
 
-void CPC88Opna::SetTimerBCounterMax() {
-	m_nTimerBCounterMax = 192*(256-m_nTimerBValue)*m_nPreScalerFM*
-		(m_nBaseClock/4);
+int CPC88Opna::TimerBTickCpuClocksX2(bool bExpansion) {
+	// Timer B advances once per 16 Timer A ticks.
+	return 16 * TimerATickCpuClocksX2(bExpansion);
+}
+
+void CPC88Opna::SetTimerACounterMax(bool bExpansion) {
+	m_nTimerACounterMaxX2 = ((1 << 10) - m_nTimerAValue) * TimerATickCpuClocksX2(bExpansion);
+}
+
+void CPC88Opna::SetTimerBCounterMax(bool bExpansion) {
+	m_nTimerBCounterMaxX2 = ((1 << 8) - m_nTimerBValue) * TimerBTickCpuClocksX2(bExpansion);
 }
 
 // set pre-scaler
 
-void CPC88Opna::SetPreScaler(int nPreScalerFM, int nPreScalerPSG) {
-	m_nTimerACounter = (m_nTimerACounter*nPreScalerFM)/m_nPreScalerFM;
-	m_nTimerBCounter = (m_nTimerBCounter*nPreScalerFM)/m_nPreScalerFM;
+void CPC88Opna::SetPreScaler(int nPreScalerFM, int nPreScalerPSG, bool bExpansion) {
+	m_nTimerACounterX2 = (m_nTimerACounterX2*nPreScalerFM)/m_nPreScalerFM;
+	m_nTimerBCounterX2 = (m_nTimerBCounterX2*nPreScalerFM)/m_nPreScalerFM;
 	m_nPreScalerFM = nPreScalerFM;
 	m_nPreScalerPSG = nPreScalerPSG;
-	SetTimerACounterMax();
-	SetTimerBCounterMax();
+	SetTimerACounterMax(bExpansion);
+	SetTimerBCounterMax(bExpansion);
 	UpdateSsgTickRate();
 	UpdateFmTickRate();
+}
+
+// Convert the chip's busy duration to CPU clocks once, rounding up.
+void CPC88Opna::MarkFmBusy(bool bExpansion, int nAddress, bool bAddressWrite) {
+	if (nAddress < 0x21 || nAddress > 0xB6) return;
+	STimerState& state = bExpansion? m_timerExpansionOpna: m_timerInternalOpn;
+	const int nChipClocks = bAddressWrite? 17: (nAddress < 0xA0? 83: 47);
+	const int nChipMhz = OpnMasterClockMhz(bExpansion);
+	const int nClocks = (nChipClocks * m_nBaseClock + nChipMhz - 1) / nChipMhz;
+	state.nBusyClocks = (std::max)(state.nBusyClocks, nClocks);
+}
+
+uint8_t CPC88Opna::ReadTimerStatus(const STimerState& state) {
+	return state.btStatus | (state.nBusyClocks > 0? 0x80: 0);
 }
 
 // read data
@@ -884,32 +700,12 @@ uint8_t CPC88Opna::ReadData() {
 		return 0x01;
 	}
 	// SSG registers $00–$0D are readable and return the last written
-	// value. $0E–$0F are I/O ports: when configured as input (bit 6/7
-	// of $07 = 0), reading returns the external port state; when
-	// configured as output, reading returns the last written value.
-	//
-	// Previously this returned a hard-coded 0xFF, which broke any
-	// read-modify-write sequence on $07 (the mixer / I/O direction
-	// register). Ys's sound driver reads $07 to preserve the mixer
-	// bits while changing I/O direction — getting $FF back caused
-	// the mixer to be overwritten with all-disabled, silencing the
-	// SSG melody channels entirely.
+	// value, including $07 for mixer and I/O direction updates.
 	if ((m_nAddress >= 0x00) && (m_nAddress <= 0x0D)) {
 		return m_abtRegisters[m_nAddress];
 	}
 	if (m_nAddress == 0x0E || m_nAddress == 0x0F) {
-		// I/O ports $0E/$0F on PC-88 are wired to the joystick input
-		// pins. $07 bits 6/7 select "input" or "output" mode for these
-		// ports inside the YM2203, but on real PC-88 hardware the pins
-		// are externally driven by the joystick connector regardless.
-		// Some sound drivers leave bits 6/7 set to "output" as a side
-		// effect of writing the mixer (their RMW preserves whatever was
-		// in $07 at boot, which can be 1). If we honoured that and
-		// returned m_abtRegisters[$0E/$0F] (a mostly-zero internal
-		// value), the game would see "all directions + all buttons
-		// pressed" — Hydlide 3 then auto-skips its opening, Xak 2 self-
-		// navigates the title menu, etc. So always report idle ($FF)
-		// here, matching what an unconnected joystick would read.
+		// Model an idle joystick even if software changes the I/O direction.
 		return 0xFF;
 	}
 	return 0xFF;
@@ -926,11 +722,7 @@ uint8_t CPC88Opna::ReadDataUpper() {
 	if (m_nSoundBoardMode != SOUNDBOARD_OPNA) {
 		return 0xFF;
 	}
-	int nAddress = m_anAddress[1] & 0xFF;
-	if ((nAddress >= 0x00) && (nAddress <= 0x10)) {
-		return ReadAdpcmData();
-	}
-	return m_abtRegisters[0x100 + nAddress];
+	return ReadAdpcmData(m_anAddress[1] & 0xFF);
 }
 
 // write address
@@ -943,21 +735,19 @@ void CPC88Opna::WriteAddress(uint8_t btAddress) {
 	m_anAddress[0] = btAddress;
 	bool bExpansion = (m_nSoundBoardMode == SOUNDBOARD_OPNA);
 	bool bPrescalerChanged = false;
+	MarkFmBusy(bExpansion, btAddress, true);
 	LoadTimerState(bExpansion? m_timerExpansionOpna: m_timerInternalOpn);
 	switch (m_nAddress) {
 	case 0x2D:
-		LogRegisterEvent('A', m_nAddress, 0);
-		SetPreScaler(6, 4);
+		SetPreScaler(6, 4, bExpansion);
 		bPrescalerChanged = true;
 		break;
 	case 0x2E:
-		LogRegisterEvent('A', m_nAddress, 0);
-		SetPreScaler(3, 2);
+		SetPreScaler(3, 2, bExpansion);
 		bPrescalerChanged = true;
 		break;
 	case 0x2F:
-		LogRegisterEvent('A', m_nAddress, 0);
-		SetPreScaler(2, 1);
+		SetPreScaler(2, 1, bExpansion);
 		bPrescalerChanged = true;
 		break;
 	}
@@ -974,6 +764,7 @@ void CPC88Opna::WriteAddressUpper(uint8_t btAddress) {
 		return;
 	}
 	m_anAddress[1] = btAddress;
+	MarkFmBusy(true, btAddress, true);
 }
 
 // write data
@@ -982,8 +773,7 @@ void CPC88Opna::WriteData(uint8_t btData) {
 	if (m_nSoundBoardMode == SOUNDBOARD_NONE) {
 		return;
 	}
-	g_nOpnTotalWrites++;
-	LogRegisterEvent('D', m_nAddress, btData);
+	MarkFmBusy(m_nSoundBoardMode == SOUNDBOARD_OPNA, m_nAddress, false);
 	WriteLowerDataForTargets(btData,
 		(m_nSoundBoardMode == SOUNDBOARD_OPN ||
 		 m_nSoundBoardMode == SOUNDBOARD_OPN_OPNA),
@@ -1036,8 +826,7 @@ void CPC88Opna::WriteDataUpper(uint8_t btData) {
 		return;
 	}
 	int nAddress = m_anAddress[1] & 0xFF;
-	g_nOpnTotalWrites++;
-	LogRegisterEvent('E', nAddress, btData);
+	MarkFmBusy(true, nAddress, false);
 	m_abtRegisters[0x100 + nAddress] = btData;
 	if ((nAddress >= 0x00) && (nAddress <= 0x10)) {
 		WriteAdpcmRegister(nAddress, btData);
@@ -1050,7 +839,7 @@ uint8_t CPC88Opna::ReadStatusSoundBoard2() {
 	if (m_nSoundBoardMode != SOUNDBOARD_OPN_OPNA) {
 		return 0xFF;
 	}
-	return m_timerExpansionOpna.btStatus;
+	return ReadTimerStatus(m_timerExpansionOpna);
 }
 
 uint8_t CPC88Opna::ReadDataSoundBoard2() {
@@ -1076,22 +865,20 @@ void CPC88Opna::WriteAddressSoundBoard2(uint8_t btAddress) {
 		return;
 	}
 	m_nSoundBoard2Address = btAddress;
+	MarkFmBusy(true, btAddress, true);
 	LoadTimerState(m_timerExpansionOpna);
 	bool bPrescalerChanged = false;
 	switch (btAddress) {
 	case 0x2D:
-		LogRegisterEvent('A', btAddress, 0);
-		SetPreScaler(6, 4);
+		SetPreScaler(6, 4, true);
 		bPrescalerChanged = true;
 		break;
 	case 0x2E:
-		LogRegisterEvent('A', btAddress, 0);
-		SetPreScaler(3, 2);
+		SetPreScaler(3, 2, true);
 		bPrescalerChanged = true;
 		break;
 	case 0x2F:
-		LogRegisterEvent('A', btAddress, 0);
-		SetPreScaler(2, 1);
+		SetPreScaler(2, 1, true);
 		bPrescalerChanged = true;
 		break;
 	}
@@ -1107,8 +894,7 @@ void CPC88Opna::WriteDataSoundBoard2(uint8_t btData) {
 	}
 	int nAddressPrev = m_nAddress;
 	m_nAddress = m_nSoundBoard2Address & 0xFF;
-	g_nOpnTotalWrites++;
-	LogRegisterEvent('S', m_nAddress, btData);
+	MarkFmBusy(true, m_nAddress, false);
 	m_abtSoundBoard2Registers[m_nAddress] = btData;
 	WriteLowerDataForTargets(btData, false, true);
 	m_nAddress = nAddressPrev;
@@ -1125,11 +911,7 @@ uint8_t CPC88Opna::ReadDataSoundBoard2Upper() {
 	if (m_nSoundBoardMode != SOUNDBOARD_OPN_OPNA) {
 		return 0xFF;
 	}
-	int nAddress = m_nSoundBoard2AddressUpper & 0xFF;
-	if ((nAddress >= 0x00) && (nAddress <= 0x10)) {
-		return ReadAdpcmData();
-	}
-	return m_abtSoundBoard2Registers[0x100 + nAddress];
+	return ReadAdpcmData(m_nSoundBoard2AddressUpper & 0xFF);
 }
 
 void CPC88Opna::WriteAddressSoundBoard2Upper(uint8_t btAddress) {
@@ -1137,6 +919,7 @@ void CPC88Opna::WriteAddressSoundBoard2Upper(uint8_t btAddress) {
 		return;
 	}
 	m_nSoundBoard2AddressUpper = btAddress;
+	MarkFmBusy(true, btAddress, true);
 }
 
 void CPC88Opna::WriteDataSoundBoard2Upper(uint8_t btData) {
@@ -1144,8 +927,7 @@ void CPC88Opna::WriteDataSoundBoard2Upper(uint8_t btData) {
 		return;
 	}
 	int nAddress = m_nSoundBoard2AddressUpper & 0xFF;
-	g_nOpnTotalWrites++;
-	LogRegisterEvent('T', nAddress, btData);
+	MarkFmBusy(true, nAddress, false);
 	m_abtSoundBoard2Registers[0x100 + nAddress] = btData;
 	if ((nAddress >= 0x00) && (nAddress <= 0x10)) {
 		WriteAdpcmRegister(nAddress, btData);
@@ -1158,13 +940,7 @@ void CPC88Opna::WriteSoundBoard2InterruptMask(uint8_t btData) {
 	// AAh bit7 is S2INTM: 0 = Sound Board II interrupt enabled,
 	// 1 = interrupt masked. Lower bits are not the mask bit.
 	m_bSoundBoard2InterruptMask = ((btData & 0x80) != 0);
-	if (m_bSoundBoard2InterruptMask &&
-		(m_nSoundBoardMode == SOUNDBOARD_OPN_OPNA))
-	{
-		UpdateInterruptRequest(false);
-	} else {
-		RefreshInterruptRequest();
-	}
+	RefreshInterruptRequest();
 }
 
 ////////////////////////////////////////////////////////////
@@ -1177,17 +953,12 @@ void CPC88Opna::SetSampleRate(int nSampleRate) {
 		nSampleRate = 44100;
 	}
 	m_nSampleRate = nSampleRate;
-	// cycles_per_sample = (Z80_clock_hz / sample_rate)
-	// stored in 8.8 fixed point so the accumulator can advance with
-	// sub-cycle precision.
-	int nClockHz = m_nBaseClock * 1000000;
-	if (nClockHz <= 0) {
-		nClockHz = 4 * 1000000;
-	}
-	m_nCyclesPerSampleX256 = (int)(((long long)nClockHz * 256) / nSampleRate);
-	if (m_nCyclesPerSampleX256 <= 0) {
-		m_nCyclesPerSampleX256 = 256;
-	}
+	m_nSampleClockPhase = 0;
+	m_nFmClockPhase = 0;
+	m_nFmResamplePhase = 0;
+	std::fill_n(m_anFmResamplePrevious, 2, 0);
+	std::fill_n(m_anFmResampleCurrent, 2, 0);
+	BuildFmEnvelopeTables();
 	UpdateSsgTickRate();
 	UpdateFmTickRate();
 	LoadTimerState(m_timerInternalOpn);
@@ -1209,7 +980,7 @@ void CPC88Opna::SetSoundBoardMode(int nMode) {
 
 // generate nFrames stereo samples and push them via the callback
 
-void CPC88Opna::Generate(int nFrames) {
+void CPC88Opna::GenerateSamples(int nFrames, bool bFmAlreadyClocked) {
 	if ((nFrames <= 0) || (m_pSampleOutputCallback == NULL)) {
 		return;
 	}
@@ -1239,7 +1010,7 @@ void CPC88Opna::Generate(int nFrames) {
 			}
 			int nFmLeft = 0;
 			int nFmRight = 0;
-			RenderFmStereoSample(nFmLeft, nFmRight);
+			RenderFmStereoSample(nFmLeft, nFmRight, bFmAlreadyClocked);
 			int nRhythmLeft = 0;
 			int nRhythmRight = 0;
 			RenderRhythmStereoSample(nRhythmLeft, nRhythmRight);
@@ -1248,22 +1019,13 @@ void CPC88Opna::Generate(int nFrames) {
 			RenderAdpcmStereoSample(nAdpcmLeft, nAdpcmRight);
 			int nLeft = 0;
 			int nRight = 0;
-			// Mix SSG and FM with relative balance. Earlier revisions
-			// halved SSG here as a workaround for thin/short FM output.
-			// After the 2026-05 FM envelope/detune fixes, that makes SSG
-			// sit too far back, but FM was still too quiet relative to
-			// Bubilator/fmgen references. Keep SSG at unity and lift FM by
-			// default; environment knobs remain for quick A/B:
-			//   X88_SSG_MIX_SCALE=0.5 restores the old SSG half-level.
-			//   X88_FM_MIX_SCALE=1.0 restores the previous FM level.
 			if (!m_bSsgMute) {
-				int n = ScaleAudioSample(nSsgSample, GetSsgMixScale());
-				nLeft += n;
-				nRight += n;
+				nLeft += nSsgSample;
+				nRight += nSsgSample;
 			}
 			if (!m_bFmMute) {
-				nLeft += ScaleAudioSample(nFmLeft, GetFmMixScale());
-				nRight += ScaleAudioSample(nFmRight, GetFmMixScale());
+				nLeft += nFmLeft;
+				nRight += nFmRight;
 			}
 			if (!m_bRhythmMute) {
 				nLeft += nRhythmLeft;
@@ -1279,36 +1041,8 @@ void CPC88Opna::Generate(int nFrames) {
 			aBuf[n*2 + 1] = (int16_t)nRight;
 		}
 		m_pSampleOutputCallback(aBuf, nThis);
-		m_nRenderedFrames += nThis;
 		nFrames -= nThis;
 	}
-}
-
-// optional OPN/OPNA register event logger
-
-void CPC88Opna::LogRegisterEvent(char chEvent, int nAddress, int nData) {
-	static int s_checked = 0;
-	static FILE* s_file = NULL;
-	if (!s_checked) {
-		s_checked = 1;
-		const char* pszPath = getenv("X88_OPN_LOG");
-		if ((pszPath != NULL) && (*pszPath != '\0')) {
-			s_file = fopen(pszPath, "wb");
-			if (s_file != NULL) {
-				fprintf(s_file,
-					"# X88000M OPN/OPNA register log\n"
-					"# columns: frame,event,address,data\n");
-			}
-		}
-	}
-	if (s_file == NULL) {
-		return;
-	}
-	fprintf(s_file, "%lld,%c,%02X,%02X\n",
-		m_nRenderedFrames,
-		chEvent,
-		nAddress & 0xFF,
-		nData & 0xFF);
 }
 
 ////////////////////////////////////////////////////////////
@@ -1344,7 +1078,7 @@ void CPC88Opna::BuildSsgTables() {
 
 // recompute the SSG ticks-per-output-sample ratio (16.16 fixed)
 
-void CPC88Opna::UpdateSsgTickRate() {
+void CPC88Opna::UpdateSsgTickRate(bool bExpansion) {
 	if ((m_nSampleRate <= 0) || (m_nPreScalerPSG <= 0) || (m_nBaseClock <= 0)) {
 		m_nSsgTicksPerSampleX16 = 0;
 		return;
@@ -1357,9 +1091,8 @@ void CPC88Opna::UpdateSsgTickRate() {
 	// tick rate of master / prescaler / 4 = 250 kHz with half-period
 	// toggle: f = 250 000 / (2 × TP). User-verified pitch matches
 	// PC-88 hardware for Ys FEENA and ハイドライド3.
-	// YM2203 chip clock is a dedicated ~4 MHz crystal, independent of
-	// the Z80 CPU clock (which can be 4 or 8 MHz on PC-8801).
-	const long long nChipHz = 4000000LL;
+	// The internal YM2203 uses 3.9936 MHz even in the 8 MHz CPU mode.
+	const long long nChipHz = bExpansion? 4000000LL: 3993600LL;
 	long long nSsgClockHz =
 		nChipHz / m_nPreScalerPSG / 4LL;
 	m_nSsgTicksPerSampleX16 = (int)((nSsgClockHz * (1LL << 16)) / m_nSampleRate);
@@ -1461,7 +1194,6 @@ void CPC88Opna::AdvanceSsgOneTick() {
 // produce one output sample by mixing the three SSG channels
 
 int CPC88Opna::RenderSsgSample() {
-	int anChAmp[SSG_CHANNEL_COUNT] = { 0, 0, 0 };
 	int nMix = 0;
 	for (int n = 0; n < SSG_CHANNEL_COUNT; n++) {
 		// Per-channel mute (Debug menu). Skip the contribution but
@@ -1506,108 +1238,7 @@ int CPC88Opna::RenderSsgSample() {
 		} else {
 			nAmp = m_anSsgVolTable[m_anSsgVolume[n] & 0x0F];
 		}
-		anChAmp[n] = nAmp;
 		nMix += nAmp;
-	}
-	// DEBUG: SSG-only status dump emitted to stderr every 0.25 sec when
-	// X88_SSG_DEBUG=1. Independent of the FM debug log so the two can
-	// be enabled separately. Includes the full $00-$0F register mirror,
-	// runtime envelope / tone / noise state, and per-channel
-	// contribution stats.
-	{
-		static int s_check = -1;
-		static bool s_enabled = false;
-		if (s_check < 0) {
-			s_check = 1;
-			const char* p = getenv("X88_SSG_DEBUG");
-			s_enabled = (p != NULL) && (*p != '\0') && (*p != '0');
-		}
-		if (s_enabled) {
-			static int s_sampleCount = 0;
-			static int s_lastReport = 0;
-			static long long s_sumAbs = 0;
-			static int s_minSample = 0;
-			static int s_maxSample = 0;
-			static long long s_sumAbsCh[SSG_CHANNEL_COUNT] = { 0, 0, 0 };
-			static int s_maxCh[SSG_CHANNEL_COUNT] = { 0, 0, 0 };
-			s_sampleCount++;
-			s_sumAbs += (nMix < 0)? -nMix: nMix;
-			if (nMix < s_minSample) s_minSample = nMix;
-			if (nMix > s_maxSample) s_maxSample = nMix;
-			for (int c = 0; c < SSG_CHANNEL_COUNT; c++) {
-				int v = anChAmp[c];
-				s_sumAbsCh[c] += v;  // anChAmp is already non-negative
-				if (v > s_maxCh[c]) s_maxCh[c] = v;
-			}
-			if (s_sampleCount - s_lastReport >= 11025) {
-				int nReportFrames = s_sampleCount - s_lastReport;
-				int nMeanAbs = (int)(s_sumAbs / nReportFrames);
-				s_lastReport = s_sampleCount;
-				fprintf(stderr,
-					"\n========== [SSG dump @ s=%d (~%.2fs)] ==========\n"
-					"section mute: SSG=%c    chMute=[A:%c B:%c C:%c]\n"
-					"mix: min=%d max=%d meanAbs=%d\n"
-					"regs: ",
-					s_sampleCount, (double)s_sampleCount / 44100.0,
-					m_bSsgMute? 'M': '.',
-					m_abSsgChMute[0]? 'M': '.',
-					m_abSsgChMute[1]? 'M': '.',
-					m_abSsgChMute[2]? 'M': '.',
-					s_minSample, s_maxSample, nMeanAbs);
-				for (int r = 0; r < 16; r++) {
-					fprintf(stderr, "%02X%s",
-						m_abtRegisters[r],
-						(r == 7)? "  " : " ");
-				}
-				fprintf(stderr, "\n");
-				// Mixer decoded
-				int nMix07 = m_btSsgMixer;
-				fprintf(stderr,
-					"mixer $07=$%02X  toneDis:[A:%d B:%d C:%d]  "
-					"noiseDis:[A:%d B:%d C:%d]  ioDir:[A:%d B:%d]\n",
-					nMix07,
-					(nMix07     ) & 1, (nMix07 >> 1) & 1, (nMix07 >> 2) & 1,
-					(nMix07 >> 3) & 1, (nMix07 >> 4) & 1, (nMix07 >> 5) & 1,
-					(nMix07 >> 6) & 1, (nMix07 >> 7) & 1);
-				// Per-channel detail
-				for (int c = 0; c < SSG_CHANNEL_COUNT; c++) {
-					int nMeanCh = (int)(s_sumAbsCh[c] / nReportFrames);
-					fprintf(stderr,
-						"ch%c %s tone_period=%4d  tone_cnt=%4d state=%d  "
-						"vol=%2d %s  contrib: max=%d meanAbs=%d\n",
-						'A' + c,
-						m_abSsgChMute[c]? "[MUTE]": "      ",
-						m_anSsgTonePeriod[c],
-						m_anSsgToneCounter[c],
-						m_anSsgToneState[c],
-						m_anSsgVolume[c],
-						m_abSsgUseEnv[c]? "ENV": "fix",
-						s_maxCh[c], nMeanCh);
-				}
-				// Noise + envelope
-				fprintf(stderr,
-					"noise: period=%d cnt=%d state=%d lfsr=%05X\n"
-					"env: period=%d cnt=%d level=%d dir=%+d hold=%c shape=$%X (cont=%d att=%d alt=%d hold=%d)\n",
-					m_nSsgNoisePeriod, m_nSsgNoiseCounter,
-					m_nSsgNoiseState, m_nSsgNoiseLfsr & 0x1FFFF,
-					m_nSsgEnvPeriod, m_nSsgEnvCounter,
-					m_nSsgEnvLevel, m_nSsgEnvDir,
-					m_bSsgEnvHolding? 'Y': 'N',
-					m_abtRegisters[0x0D] & 0x0F,
-					(m_abtRegisters[0x0D] >> 3) & 1,
-					(m_abtRegisters[0x0D] >> 2) & 1,
-					(m_abtRegisters[0x0D] >> 1) & 1,
-					(m_abtRegisters[0x0D]     ) & 1);
-				fflush(stderr);
-				s_sumAbs = 0;
-				s_minSample = 0;
-				s_maxSample = 0;
-				for (int c = 0; c < SSG_CHANNEL_COUNT; c++) {
-					s_sumAbsCh[c] = 0;
-					s_maxCh[c] = 0;
-				}
-			}
-		}
 	}
 	// Note: no static DC offset is subtracted. The signal swings
 	// between 0 and (sum of active channel amplitudes), so it
@@ -1621,31 +1252,6 @@ int CPC88Opna::RenderSsgSample() {
 // handle a write to one of the SSG registers ($00–$0F)
 
 void CPC88Opna::OnSsgRegisterWrite(int nAddress, uint8_t btData) {
-	// Per-write log gated by X88_SSG_DEBUG=1. Logs every $00-$0F write
-	// in the order they arrive so we can see exactly what the sound
-	// driver does (envelope period sequences for melody-via-envelope
-	// tricks, mixer toggles, vol register modulation, etc.).
-	{
-		static int s_check = -1;
-		static bool s_enabled = false;
-		if (s_check < 0) {
-			s_check = 1;
-			const char* p = getenv("X88_SSG_DEBUG");
-			s_enabled = (p != NULL) && (*p != '\0') && (*p != '0');
-		}
-		if (s_enabled) {
-			static const char* kRegName[16] = {
-				"At.lo", "At.hi", "Bt.lo", "Bt.hi",
-				"Ct.lo", "Ct.hi", "noise", "mixer",
-				"Avol ", "Bvol ", "Cvol ", "ep.lo",
-				"ep.hi", "shape", "ioA  ", "ioB  "
-			};
-			fprintf(stderr, "[SSG] $%02X=%02X (%s)\n",
-				nAddress, btData,
-				(nAddress < 16)? kRegName[nAddress]: "?    ");
-			fflush(stderr);
-		}
-	}
 	switch (nAddress) {
 	case 0x00: // CH A tone period low
 	case 0x02: // CH B tone period low
@@ -1706,24 +1312,42 @@ void CPC88Opna::OnSsgRegisterWrite(int nAddress, uint8_t btData) {
 	}
 }
 
-// advance sample accumulator and emit samples as they accumulate
-
-void CPC88Opna::AdvanceSampleAccumulator(int nClock) {
-	if (m_nCyclesPerSampleX256 <= 0) {
+void CPC88Opna::PassClock(int nClock) {
+	const int64_t nCpuHz = m_nBaseClock * 1000000LL;
+	if (nCpuHz <= 0 || m_nSampleRate <= 0) {
+		AdvanceClock(nClock);
 		return;
 	}
-	m_nSampleAccumX256 += nClock * 256;
-	int nReadyFrames = 0;
-	while (m_nSampleAccumX256 >= m_nCyclesPerSampleX256) {
-		m_nSampleAccumX256 -= m_nCyclesPerSampleX256;
-		nReadyFrames++;
-		// Cap per-call to avoid pathological catch-up bursts.
-		if (nReadyFrames >= 1024) {
-			break;
+	const bool bResamplingFm = m_nSampleRate != FM_SYNTH_RATE;
+	while (nClock > 0) {
+		int nStep = nClock;
+		if (m_nSampleClockPhase + (int64_t)nStep * m_nSampleRate >= nCpuHz) {
+			nStep = (int)((nCpuHz - m_nSampleClockPhase + m_nSampleRate - 1) / m_nSampleRate);
 		}
-	}
-	if (nReadyFrames > 0) {
-		Generate(nReadyFrames);
+		if (bResamplingFm && m_nFmClockPhase + (int64_t)nStep * FM_SYNTH_RATE >= nCpuHz) {
+			nStep = (int)((nCpuHz - m_nFmClockPhase + FM_SYNTH_RATE - 1) / FM_SYNTH_RATE);
+		}
+		AdvanceClock(nStep);
+		nClock -= nStep;
+		m_nSampleClockPhase += (int64_t)nStep * m_nSampleRate;
+		if (bResamplingFm) {
+			m_nFmClockPhase += (int64_t)nStep * FM_SYNTH_RATE;
+		}
+		while (m_nSampleClockPhase >= nCpuHz || m_nFmClockPhase >= nCpuHz) {
+			// If both boundaries land in one CPU cycle, compare their
+			// fractional times and synthesize FM first on an exact tie.
+			if (m_nFmClockPhase >= nCpuHz &&
+				(m_nSampleClockPhase < nCpuHz ||
+				 (m_nFmClockPhase - nCpuHz) * m_nSampleRate >=
+				 (m_nSampleClockPhase - nCpuHz) * FM_SYNTH_RATE))
+			{
+				m_nFmClockPhase -= nCpuHz;
+				AdvanceFmSynthesis();
+			} else {
+				m_nSampleClockPhase -= nCpuHz;
+				GenerateSamples(1, bResamplingFm);
+			}
+		}
 	}
 }
 
@@ -1731,9 +1355,9 @@ void CPC88Opna::AdvanceSampleAccumulator(int nClock) {
 // Phase C-FM: YM2203/YM2608 FM synthesis.
 //
 // The renderer keeps all FM operator/channel state here and mixes
-// YM2203 channels plus YM2608 extension channels through Generate().
+// YM2203 channels and YM2608 extension channels share the stereo mixer.
 
-// build sin / exp / envelope rate / detune tables from formulas
+// build the fixed FM lookup tables
 
 void CPC88Opna::BuildFmTables() {
 	const double dPI = 3.14159265358979323846;
@@ -1761,7 +1385,7 @@ void CPC88Opna::BuildFmTables() {
 	// was 4096 (~13-bit), but that gave half the modulation depth of
 	// the chip and made FM patches sound thin / under-modulated. To
 	// keep the final mix in int16 range despite the larger per-op
-	// output, RenderFmSample() right-shifts the mixed FM signal by 1
+	// output, the final mixer right-shifts the mixed FM signal by 1
 	// before returning. The shift happens AFTER the modulation feed-
 	// forward path, so modulators still drive carriers at the full
 	// ±8192 amplitude (= correct modulation index for typical patches).
@@ -1774,83 +1398,6 @@ void CPC88Opna::BuildFmTables() {
 	for (int n = 0; n < FM_LFO_TABLE_SIZE; n++) {
 		double dAngle = ((double)n / (double)FM_LFO_TABLE_SIZE) * dPI * 2.0;
 		m_anFmLfoSinTable[n] = (int)(sin(dAngle) * 1024.0);
-	}
-
-	// Envelope rate table: rate 0..63 → average counter increment per
-	// FM section clock, in 16.16 fixed point. The standard YM2151/
-	// YM2203 envelope counter formula uses two parameters derived from
-	// the 6-bit effective rate:
-	//
-	//   shift = 11 - (rate >> 2)     // larger rate = smaller shift = faster
-	//   add   = 4 + (rate & 3)       // 4..7
-	//
-	// On real hardware the counter is decremented by `add` whenever the
-	// global tick number is divisible by `1 << shift`. The average
-	// per-tick increment is therefore add / (1 << shift). We store the
-	// average in 16.16 fixed point so that the per-sample envelope
-	// update in Phase C-FM-2 just becomes a saturating addition.
-	double dEnvRateScale = ReadEnvDouble("X88_FM_ENV_RATE_SCALE", 1.0, 0.000001, 16.0);
-	double adEnvRateScaleByRate[FM_ENV_RATE_TABLE_SIZE];
-	for (int nRate = 0; nRate < FM_ENV_RATE_TABLE_SIZE; nRate++) {
-		// 2026-05 Scheme CH3 comparison:
-		// The previous global shift=13 approximation still made FM
-		// percussion decay too quickly. Black-box comparison against
-		// Scheme CH3 and YS Opening CH1 references showed the best broad
-		// fit with lower/mid effective rates at 0.20x and high rates at
-		// 0.12x. Environment overrides below remain available for further
-		// A/B testing; X88_FM_ENV_RATE_BANDS=0-63:1 restores the prior
-		// post-v1.0.2 shift=13 behavior.
-		adEnvRateScaleByRate[nRate] = (nRate <= 35)? 0.20: 0.12;
-	}
-	{
-		const char* pszBands = getenv("X88_FM_ENV_RATE_BANDS");
-		if ((pszBands != NULL) && (*pszBands != '\0')) {
-			char szBands[512];
-			strncpy(szBands, pszBands, sizeof(szBands) - 1);
-			szBands[sizeof(szBands) - 1] = '\0';
-			char* pszTok = strtok(szBands, ",");
-			while (pszTok != NULL) {
-				int nFirst = -1;
-				int nLast = -1;
-				double dScale = 1.0;
-				if (sscanf(pszTok, "%d-%d:%lf", &nFirst, &nLast, &dScale) == 3 ||
-					sscanf(pszTok, "%d:%lf", &nFirst, &dScale) == 2)
-				{
-					if (nLast < 0) nLast = nFirst;
-					if (nFirst < 0) nFirst = 0;
-					if (nLast >= FM_ENV_RATE_TABLE_SIZE) nLast = FM_ENV_RATE_TABLE_SIZE - 1;
-					if ((nFirst <= nLast) && (dScale > 0.0) && (dScale < 16.0)) {
-						for (int nRate = nFirst; nRate <= nLast; nRate++) {
-							adEnvRateScaleByRate[nRate] = dScale;
-						}
-					}
-				}
-				pszTok = strtok(NULL, ",");
-			}
-		}
-	}
-	for (int nRate = 0; nRate < FM_ENV_RATE_TABLE_SIZE; nRate++) {
-		if (nRate < 2) {
-			// Rates 0 and 1 are effectively zero (envelope frozen).
-			m_anFmEnvRateTable[nRate] = 0;
-		} else {
-			// 2026-04-17: shift base increased from 11 → 13 (envelope
-			// ~4× slower across the board) after A/B comparing Ys piano
-			// tone against fmgen. Our prior formula made piano carrier
-			// decay ~93 ms at DR=7+KSR=6 (rate=20), vs ~340 ms on the
-			// reference. A crude global slowdown brings the piano into
-			// the right ballpark without needing the exact decap-derived
-			// rate-selector LUT. Other patches (sustained pads, rapid
-			// release) are more tolerant of this because R=0 still
-			// freezes the envelope regardless of shift.
-			int nShift = 13 - (nRate >> 2);
-			int nAdd   = 4 + (nRate & 3);
-			if (nShift < 0) nShift = 0;
-			// (add << 16) >> shift = (add * 65536) / (1 << shift)
-			m_anFmEnvRateTable[nRate] =
-				(int)((double)((nAdd << 16) >> nShift) *
-					dEnvRateScale * adEnvRateScaleByRate[nRate] + 0.5);
-		}
 	}
 
 	// Detune table values are derived from s_anFmDetuneMilliHz[][][]
@@ -1911,56 +1458,50 @@ void CPC88Opna::ResetFmState() {
 			op.nOutPrev   = 0;
 		}
 	}
-	m_bFmCh3SpecialMode = false;
-	m_bCsmKeyState = false;
 	for (int n = 0; n < FM_CHANNEL_COUNT; n++) m_abtFmFnumLatch[n] = 0;
 	for (int nCh = 0; nCh < FM_CHANNEL_COUNT; nCh++) {
 		for (int n = 0; n < 3; n++) m_abtFmCh3FnumLatch[nCh][n] = 0;
 	}
 }
 
-// recompute FM ticks-per-output-sample (informational; the per-sample
-// path uses operator phase increments directly)
+// Build the average 16.16 attenuation step rate for each output sample.
+void CPC88Opna::BuildFmEnvelopeTables() {
+	for (int nRate = 0; nRate < FM_ENV_RATE_TABLE_SIZE; nRate++) {
+		if (nRate < 2) {
+			m_anFmEnvRateTable[nRate] = 0;
+			continue;
+		}
+		const int nShift = 13 - (nRate >> 2);
+		const int nAdd = 4 + (nRate & 3);
+		// Single-carrier YM2203 and YM2608 reference output at the normal prescaler
+		// give about 208 dB/s at rate 36, 692 dB/s at 44, and 5550
+		// dB/s at 56. The top four rates share a fast plateau.
+		// Keep the growth through rate 59 even when nShift is negative.
+		const double dRateScale = (nRate < 32)? 0.21: ((nRate < 44)? 0.20: 0.167);
+		const double dSteps = (nRate >= 60)? 32.0: std::ldexp((double)nAdd, -nShift);
+		m_anFmEnvRateTable[nRate] = (int)(dSteps * (1 << 16) * dRateScale + 0.5);
+	}
+}
 
+// Refresh the detune conversion table and LFO phase increment.
 void CPC88Opna::UpdateFmTickRate() {
 	if ((m_nSampleRate <= 0) || (m_nPreScalerFM <= 0) || (m_nBaseClock <= 0)) {
-		m_nFmTicksPerSampleX16 = 0;
-		m_nFmPhaseScaleX16     = 0;
 		UpdateOpnaLfoPhaseInc();
 		return;
 	}
-	// FM section clock = chip / prescaler_fm / 6. The YM2203 chip clock
-	// is a dedicated ~4 MHz crystal on PC-8801, independent of Z80 clock.
-	const long long nChipHz = 4000000LL;
-	long long nFmClockHz =
-		nChipHz / m_nPreScalerFM / 6LL;
-	m_nFmTicksPerSampleX16 = (int)((nFmClockHz * (1LL << 16)) / m_nSampleRate);
-	if (m_nFmTicksPerSampleX16 < 0) {
-		m_nFmTicksPerSampleX16 = 0;
-	}
+	constexpr long long nMaster = 4000000;
 
-	// Phase increment scale factor (16.16 fixed point):
-	//   scale = master * 65536 / (prescaler_fm * 24 * sample_rate)
-	// For 4 MHz / 6 / 44100 this is ≈ 41 280 (≈ 0.6299), matching the
-	// YM2203 spec frequency formula. RecomputeFmOperatorPhaseInc()
-	// multiplies (FNUM << BLOCK) by this scale to derive the per-
-	// output-sample phase increment.
-	long long nMaster = nChipHz;
-	m_nFmPhaseScaleX16 = ComputeFmPhaseScaleX16();
-
-	// Re-derive the detune phase increment table. The manual's Hz
-	// values were measured at master clock = 8 MHz; at any other clock
-	// the chip's phase generator produces proportionally different Hz
-	// offsets. Convert each entry to the same 16.16 nIncX16 units used
-	// by RecomputeFmOperatorPhaseInc.
+	// Table 2-6 gives detune at the YM2608's nominal FM synthesis clock.
+	// The YM2203's nominal FM synthesis clock is equivalent at the
+	// default divider. Keep the same conversion for both devices and
+	// apply the fitted PC-88 clock ratio together with F-Number.
 	//
 	//   freq_Hz                  = milliHz * (master / 8e6) / 1000
-	//   phase_inc_per_sample     = freq_Hz * (1 << 20) / sample_rate
+	//   phase_inc_per_sample     = freq_Hz * (1 << FM_PHASE_BITS) / FM_SYNTH_RATE
 	//   phase_inc_per_sample_x16 = phase_inc_per_sample * (1 << 16)
 	//
 	// To stay inside int64 we factor master/8MHz as a 16.16 ratio:
 	long long nMasterRatioX16 = (nMaster << 16) / 8000000LL;  // 65536 @ 8 MHz
-	double dDtScale = ReadEnvDouble("X88_FM_DT_SCALE", 1.0, 0.0, 16.0);
 	for (int b = 0; b < FM_DT_BLOCKS; b++) {
 		for (int n = 0; n < FM_DT_NOTES; n++) {
 			for (int f = 0; f < FM_DT_FDS; f++) {
@@ -1969,14 +1510,11 @@ void CPC88Opna::UpdateFmTickRate() {
 					m_anFmDetunePhaseInc[b][n][f] = 0;
 					continue;
 				}
-				// nResult = milliHz * master_ratio_x16 * 2^20
-				//             / (1000 * sample_rate)
-				// bits: 11 + 17 + 20 = 48 → safe in int64.
 				long long nNum = nMHz * nMasterRatioX16;
-				nNum <<= 20;
-				long long nDen = 1000LL * (long long)m_nSampleRate;
+				nNum <<= FM_PHASE_BITS;
+				long long nDen = 1000LL * FM_SYNTH_RATE;
 				m_anFmDetunePhaseInc[b][n][f] =
-					(int)((double)(nNum / nDen) * dDtScale + 0.5);
+					2 * (int)(nNum / nDen);
 			}
 		}
 	}
@@ -1993,7 +1531,7 @@ void CPC88Opna::UpdateOpnaLfoPhaseInc() {
 	}
 	int nFreq = m_btOpnaLfoControl & 0x07;
 	double dInc = s_adLfoFreqHz[nFreq] *
-		(double)(1u << FM_LFO_PHASE_BITS) / (double)m_nSampleRate;
+		(double)(1u << FM_LFO_PHASE_BITS) / FM_SYNTH_RATE;
 	if (dInc < 1.0) dInc = 1.0;
 	if (dInc > 4294967295.0) dInc = 4294967295.0;
 	m_nOpnaLfoPhaseInc = (uint32_t)(dInc + 0.5);
@@ -2034,11 +1572,15 @@ int CPC88Opna::ComputeFmPhaseScaleX16() {
 		return 0;
 	}
 	const long long nChipHz = 4000000LL;
-	long long nDiv = (long long)m_nPreScalerFM * 24LL * (long long)m_nSampleRate;
+	long long nDiv = (long long)m_nPreScalerFM * 24LL * FM_SYNTH_RATE;
 	if (nDiv <= 0) {
 		return 0;
 	}
-	return (int)((nChipHz * (1LL << 16)) / nDiv);
+	// The frequency formula uses a 20-bit phase unit. Convert it to
+	// the accumulator's resolution and retain 16 fractional bits
+	// until detune and multiple have been applied.
+	const long long nPhaseUnitsX16 = 1LL << (16 + FM_PHASE_BITS - 20);
+	return (int)((nChipHz * nPhaseUnitsX16) / nDiv);
 }
 
 void CPC88Opna::ApplyFmClockToChannels(int nChannelBase, int nChannelCount) {
@@ -2066,19 +1608,14 @@ void CPC88Opna::RecomputeFmOperatorPhaseInc(int nChannel, int nOpIndex) {
 	// values for op0/op1/op2, op3 always uses the channel-wide value.
 	uint16_t wFnum;
 	uint8_t btBlock;
-	if (((nChannel == INTERNAL_FM_CHANNEL_BASE + 2) ||
-		 (nChannel == EXPANSION_FM_CHANNEL_BASE + 2) ||
-		 (nChannel == EXPANSION_FM_CHANNEL_BASE + 5)) &&
-		(ch.nSpecialMode != 0) && (nOpIndex < 3))
-	{
+	if ((ch.nSpecialMode != 0) && (nOpIndex < 3)) {
 		wFnum   = ch.awFnumPerOp[nOpIndex];
 		btBlock = ch.abtBlockPerOp[nOpIndex];
 	} else {
 		wFnum   = ch.wFnum;
 		btBlock = ch.btBlock;
 	}
-	// Base phase increment (per output sample, scaled to the 20-bit
-	// phase accumulator) using the YM2203 spec frequency formula.
+	// Base phase increment per synthesis sample using the FM frequency formula.
 	long long nBase = (long long)wFnum << btBlock;
 	long long nIncX16 = nBase * (long long)ch.nFmPhaseScaleX16;
 	// Apply MUL (multiple): MUL=0 means 0.5×, MUL=1..15 means 1×..15×.
@@ -2110,36 +1647,20 @@ void CPC88Opna::RecomputeFmOperatorPhaseInc(int nChannel, int nOpIndex) {
 		if (nBlk > 7) nBlk = 7;
 		// Stored value is already in the 16.16 nIncX16 unit system.
 		long long nDtOfs = (long long)m_anFmDetunePhaseInc[nBlk][nNote][nFd];
-			if (ReadEnvBool("X88_FM_DT_APPLY_MUL", true)) {
-				// 2026-05 Scheme DeathWorld CH2 comparison: ALGO 4 patches
-				// with detuned high-MUL operators sounded too thin when DT
-				// was applied as a fixed Hz offset after MUL. YS Opening CH1
-				// then showed that the follow amount is worth exposing for
-				// A/B. DeathWorld still needs the full MUL-following behavior
-				// for the two-chain thickness, so that remains the default.
-				// Set X88_FM_DT_APPLY_MUL=0 or X88_FM_DT_MUL_WEIGHT=0 to test
-				// the older fixed-offset behaviour.
-			int nDtMul = op.btMul;
-			double dWeight = ReadEnvDouble("X88_FM_DT_MUL_WEIGHT", 1.0,
-				0.0, 1.0);
-			double dMulScale;
-			if (nDtMul == 0) {
-				dMulScale = 0.5;
-			} else {
-				dMulScale = (double)nDtMul;
-			}
-			double dAppliedScale = 1.0 + (dMulScale - 1.0) * dWeight;
-			nDtOfs = (long long)((double)nDtOfs * dAppliedScale +
-				((nDtOfs >= 0)? 0.5: -0.5));
-		}
+		// Detune follows the operator multiplier, including MUL=0 (half rate).
+		nDtOfs = nMul == 0? (nDtOfs + 1) / 2: nDtOfs * nMul;
 		if (bDtNeg) nDtOfs = -nDtOfs;
 		nIncX16 += nDtOfs;
 	}
+	// PC-88 reference captures give the same FM pitch for both chips
+	// at their normal dividers. Apply the 3.9936 / 4 MHz ratio to
+	// F-Number and detune together.
+	nIncX16 = (nIncX16 * 624) / 625;
 	uint32_t nInc;
 	if (nIncX16 < 0) {
 		nInc = 0;
 	} else {
-		nInc = (uint32_t)(nIncX16 >> 16);
+		nInc = (uint32_t)((nIncX16 + (1 << 15)) >> 16);
 	}
 	// Clamp to a reasonable maximum so a runaway FNUM/BLOCK/MUL/DT
 	// combination doesn't produce wraparound noise.
@@ -2180,45 +1701,13 @@ bool CPC88Opna::ResolveFmSlotAddress(int nAddress, int& nChannel, int& nOpIndex)
 
 // handle a write to any FM register ($28, $30..$B2)
 
-void CPC88Opna::OnFmRegisterWrite(int nAddress, uint8_t btData) {
-	OnFmRegisterWriteAt(0, INTERNAL_FM_CHANNEL_BASE, nAddress, btData);
-}
-
 void CPC88Opna::OnFmRegisterWriteAt(int nPage, int nChannelBase,
 	int nAddress, uint8_t btData)
 {
 	if ((nChannelBase < 0) || (nChannelBase >= FM_CHANNEL_COUNT)) {
 		return;
 	}
-	// Always count writes, even when X88_FM_DEBUG is off — the
-	// counter is reported by the per-second [FM-mix] status line.
-	extern int g_nFmTotalWrites;
-	g_nFmTotalWrites++;
-	// Optional debug logging — enable with X88_FM_DEBUG=1.
-	{
-		static int s_check = -1;
-		static bool s_enabled = false;
-		if (s_check < 0) {
-			s_check = 1;
-			const char* p = getenv("X88_FM_DEBUG");
-			s_enabled = (p != NULL) && (*p != '\0') && (*p != '0');
-		}
-		if (s_enabled) {
-			// Log only "interesting" register writes (algorithm /
-			// feedback / key on/off) so we can see how the music
-			// is configuring channels without drowning out the
-			// [FM-mix] status lines.
-			if ((nAddress >= 0xB0 && nAddress <= 0xB2) ||
-			    nAddress == 0x28)
-			{
-				fprintf(stderr,
-					"[FM]  $%02X=%02X\n", nAddress, btData);
-				fflush(stderr);
-			}
-		}
-	}
-
-	if (nAddress == 0x22) {
+	if (nPage == 0 && nAddress == 0x22) {
 		if (nChannelBase == EXPANSION_FM_CHANNEL_BASE ||
 			nChannelBase == EXPANSION_FM_CHANNEL_BASE + 3)
 		{
@@ -2231,12 +1720,19 @@ void CPC88Opna::OnFmRegisterWriteAt(int nPage, int nChannelBase,
 		return;
 	}
 
-	// Key on/off
-	if (nAddress == 0x28) {
+	if (nPage == 0 && nChannelBase == EXPANSION_FM_CHANNEL_BASE &&
+		nAddress == 0x29)
+	{
+		m_btOpnaModeIrq = btData & 0x9F;
+		RefreshInterruptRequest();
+		return;
+	}
+
+	if (nPage == 0 && nAddress == 0x28) {
+		const bool bSixChannels = nChannelBase == EXPANSION_FM_CHANNEL_BASE &&
+			(m_btOpnaModeIrq & 0x80) != 0;
 		OnFmKeyOnOffAt(nChannelBase,
-			(nChannelBase == EXPANSION_FM_CHANNEL_BASE)?
-				OPNA_FM_CHANNEL_COUNT: OPN_FM_CHANNEL_COUNT,
-			btData);
+			bSixChannels? OPNA_FM_CHANNEL_COUNT: OPN_FM_CHANNEL_COUNT, btData);
 		return;
 	}
 
@@ -2306,8 +1802,10 @@ void CPC88Opna::OnFmRegisterWriteAt(int nPage, int nChannelBase,
 		m_abtFmFnumLatch[nCh] = btData & 0x3F;  // BLOCK[2:0] + FNUM[10:8]
 		return;
 	}
-	// CH3/CH6 special mode F-Number low for slots S1/S2/S3.
-	// Manual Table 2-2 maps these in slot order:
+	// Table 2-2 footnote 1 limits the per-slot frequency registers to CH3.
+	// Upper-port writes at the same addresses do not set CH6 pitch.
+	if (nPage != 0 && nAddress >= 0xA8 && nAddress <= 0xAE) return;
+	// CH3 special mode F-Number low for slots S1/S2/S3:
 	//   $A9=S1(OP1), $AA=S2(OP2), $A8=S3(OP3).
 	// S4(OP4) always uses the normal channel F-Number ($A2/$A6).
 	if ((nAddress >= 0xA8) && (nAddress <= 0xAA)) {
@@ -2324,7 +1822,7 @@ void CPC88Opna::OnFmRegisterWriteAt(int nPage, int nChannelBase,
 		}
 		return;
 	}
-	// CH3/CH6 special mode BLOCK + F-Number high for S1/S2/S3.
+	// CH3 special mode BLOCK + F-Number high for S1/S2/S3.
 	// Address-to-slot order is the same as $A8-$AA above.
 	if ((nAddress >= 0xAC) && (nAddress <= 0xAE)) {
 		int nSpecialCh = nChannelBase + 2;
@@ -2354,13 +1852,11 @@ void CPC88Opna::OnFmRegisterWriteAt(int nPage, int nChannelBase,
 
 // handle key on/off ($28)
 
-void CPC88Opna::OnFmKeyOnOff(uint8_t btData) {
-	OnFmKeyOnOffAt(INTERNAL_FM_CHANNEL_BASE, OPN_FM_CHANNEL_COUNT, btData);
-}
-
 void CPC88Opna::OnFmKeyOnOffAt(int nChannelBase, int nChannelCount,
 	uint8_t btData)
 {
+	// Channel select 3 and 7 are unused even in six-channel mode.
+	if ((btData & 0x03) == 0x03) return;
 	int nCh;
 	if (nChannelCount > 3) {
 		nCh = (btData & 0x03) + ((btData & 0x04)? 3: 0);
@@ -2381,26 +1877,17 @@ void CPC88Opna::OnFmKeyOnOffAt(int nChannelBase, int nChannelCount,
 	for (int nOp = 0; nOp < FM_OP_PER_CHANNEL; nOp++) {
 		bool bKey = ((btData >> (4 + nOp)) & 1) != 0;
 		SFmOperator& op = ch.aOp[nOp];
-			bool bRetrigger = bKey &&
-				(!op.bKeyOn || ShouldRetriggerFmOnKeyWrite());
-			if (bRetrigger) {
-				// Key-on edge: transition to ATTACK. Repeated writes with the
-				// same key-on mask must not retrigger by default; some drivers
-				// rewrite $28 while updating F-Number/special-mode registers.
-				// Treating those writes as fresh attacks makes notes sound in
-				// the middle of parameter updates. The EG level is left at its
-				// current attenuation because forcing it to 1023 made attacks
-				// too soft in Scheme and is not how the existing tuning was
-				// balanced.
+		// A key-on edge starts attack from the current level.
+		if (bKey && !op.bKeyOn) {
 			op.bKeyOn = true;
 			op.nEnvState = FM_ENV_ATTACK;
 			op.nEnvCounter = 0;
 			op.nOutPrev = 0;
-			ch.anFeedback[0] = 0;
-			ch.anFeedback[1] = 0;
-			if (ShouldResetFmPhaseOnKeyOn()) {
-				op.nPhase = 0;
+			if (nOp == 0) {
+				ch.anFeedback[0] = 0;
+				ch.anFeedback[1] = 0;
 			}
+			op.nPhase = 0;
 			// SSG-EG: initial inversion comes from the Att (bit 2)
 			// of the shape, but only when SSG-EG is enabled (bit 3).
 			if (op.btSsgEg & 0x08) {
@@ -2410,47 +1897,39 @@ void CPC88Opna::OnFmKeyOnOffAt(int nChannelBase, int nChannelCount,
 			}
 		} else if (!bKey && op.bKeyOn) {
 			op.bKeyOn = false;
-			// If SSG-EG was running with the envelope inverted,
-			// "freeze" the apparent level into the real env_level
-			// so that the standard RELEASE rate then attenuates it
-			// from where the listener last heard it (rather than
-			// from env_level=1023, which under inversion would mean
-			// "still loud" and a release that does nothing audible).
-			if ((op.btSsgEg & 0x08) && op.bSsgEgInverted) {
-				op.nEnvLevel = 1023 - op.nEnvLevel;
-				if (op.nEnvLevel < 0)    op.nEnvLevel = 0;
-				if (op.nEnvLevel > 1023) op.nEnvLevel = 1023;
-				op.bSsgEgInverted = false;
+			const STimerState& state = nChannelBase == EXPANSION_FM_CHANNEL_BASE?
+				m_timerExpansionOpna: m_timerInternalOpn;
+			if (nCh != nChannelBase + 2 ||
+				(state.nCsmKeyOffClocksX2 == 0 && !state.bCsmAttackPending))
+			{
+				ReleaseFmOperator(op);
 			}
-			op.nEnvState = FM_ENV_RELEASE;
 		}
 	}
 }
 
-// CSM (CH3 mode D7) auto key trigger from Timer A overflow.
-//
-// Per the YM2203/YM2608 spec (and verified against the reference
-// write-up at mydocuments.g2.xrea.com/html/p8/csm_voice.html):
-//   "Timer-A のオーバーフロー毎に ch.3 の 4 オペレータが
-//    自動的に一括キーオンされる"
-// CSM is **key-on only**, no automatic key-off. Formant shaping is
-// the responsibility of software, which rewrites TL/F-Number on the
-// Timer A interrupt; the chip just retriggers the envelope to
-// ATTACK every overflow.
-//
-	// Implementation: emulate a key-on write on all 4 operators of the
-	// chip-local CH3. The envelope is retriggered from the current level,
-	// while phase and feedback history are reset for deterministic starts.
-// The operator's bKeyOn flag (driven by $28) is intentionally not
-// touched; a software-issued $28 key-off still latches cleanly via
-// the next OnFmKeyOnOff call.
+void CPC88Opna::ReleaseFmOperator(SFmOperator& op) {
+	// Continue releasing from the audible SSG-EG level.
+	if ((op.btSsgEg & 0x08) && op.bSsgEgInverted) {
+		op.nEnvLevel = 1023 - op.nEnvLevel;
+		op.bSsgEgInverted = false;
+	}
+	op.nEnvState = FM_ENV_RELEASE;
+}
+
+void CPC88Opna::OnCsmKeyRelease(int nChannelBase) {
+	SFmChannel& ch = m_aFmCh[nChannelBase + 2];
+	for (int nOp = 0; nOp < FM_OP_PER_CHANNEL; nOp++) {
+		SFmOperator& op = ch.aOp[nOp];
+		if (!op.bKeyOn) ReleaseFmOperator(op);
+	}
+}
 
 void CPC88Opna::OnCsmKeyTrigger(int nChannelBase) {
 	int nChannel = nChannelBase + 2;
 	if ((nChannel < 0) || (nChannel >= FM_CHANNEL_COUNT)) {
 		return;
 	}
-	m_bCsmKeyState = true;
 	SFmChannel& ch = m_aFmCh[nChannel];
 	ch.anFeedback[0] = 0;
 	ch.anFeedback[1] = 0;
@@ -2459,12 +1938,7 @@ void CPC88Opna::OnCsmKeyTrigger(int nChannelBase) {
 		op.nEnvState   = FM_ENV_ATTACK;
 		op.nEnvCounter = 0;
 		op.nOutPrev    = 0;
-		// Reset phase on every CSM trigger so all 4 sinusoids
-		// re-align at the Timer A period boundary. This is what
-		// produces the regularly-spaced harmonic ladder that
-		// reference implementations show in the spectrogram —
-		// without phase reset, the four oscillators drift freely
-		// and the formant pattern smears out.
+		// Align the operators at the start of each Timer A pulse.
 		op.nPhase = 0;
 		if (op.btSsgEg & 0x08) {
 			op.bSsgEgInverted = (op.btSsgEg & 0x04) != 0;
@@ -2486,11 +1960,7 @@ int CPC88Opna::ComputeFmKsr(int nChannel, int nOpIndex) {
 	const SFmOperator& op = ch.aOp[nOpIndex];
 	uint16_t wFnum;
 	uint8_t btBlock;
-	if (((nChannel == INTERNAL_FM_CHANNEL_BASE + 2) ||
-		 (nChannel == EXPANSION_FM_CHANNEL_BASE + 2) ||
-		 (nChannel == EXPANSION_FM_CHANNEL_BASE + 5)) &&
-		(ch.nSpecialMode != 0) && (nOpIndex < 3))
-	{
+	if ((ch.nSpecialMode != 0) && (nOpIndex < 3)) {
 		wFnum   = ch.awFnumPerOp[nOpIndex];
 		btBlock = ch.abtBlockPerOp[nOpIndex];
 	} else {
@@ -2525,17 +1995,25 @@ int CPC88Opna::ComputeFmKsr(int nChannel, int nOpIndex) {
 
 // advance an operator's envelope state machine by one output sample
 
-	void CPC88Opna::AdvanceFmEnvelope(SFmOperator& op, int nKsr,
-		int nAlgo, int nFb) {
+void CPC88Opna::AdvanceFmEnvelope(SFmOperator& op, int nKsr)
+{
 	int nRate = 0;
 	switch (op.nEnvState) {
-	case FM_ENV_ATTACK:
+	case FM_ENV_ATTACK: {
 		// YM2151/YM2203 rule: a 5-bit AR/DR/SR field of 0 forces the
 		// rate to 0 (envelope stopped) regardless of KSR. Without this
 		// check, an AR=0 op would still attack slowly via KSR alone.
 		if (op.btAr == 0) return;
 		nRate = op.btAr * 2 + nKsr;
-		if (nRate > 63) nRate = 63;
+		// Single-carrier OPN and OPNA captures reach full attack on
+		// the first synthesis step at effective rate 60 and above.
+		constexpr int kInstantAttackRate = 60;
+		if (nRate >= kInstantAttackRate) {
+			op.nEnvLevel = 0;
+			op.nEnvState = FM_ENV_DECAY;
+			op.nEnvCounter = 0;
+			return;
+		}
 		op.nEnvCounter += m_anFmEnvRateTable[nRate];
 		while (op.nEnvCounter >= (1 << 16)) {
 			op.nEnvCounter -= (1 << 16);
@@ -2554,41 +2032,30 @@ int CPC88Opna::ComputeFmKsr(int nChannel, int nOpIndex) {
 			}
 		}
 		break;
-	case FM_ENV_DECAY:
-		{
-			// DR=0 → envelope stops (true "no decay"). KSR alone must not
-			// drive the rate.
-			if (op.btDr == 0) return;
-			nRate = op.btDr * 2 + nKsr;
-			if (nRate > 63) nRate = 63;
-			int nDecayInc = ScaleFmEnvRateInc(
-				m_anFmEnvRateTable[nRate],
-				"X88_FM_DECAY_RATE_SCALE",
-				1.0);
-			nDecayInc = ScaleSignedInt(nDecayInc,
-				GetFmPercussiveDecayScale(nAlgo, nFb));
-			if (nDecayInc < 1) nDecayInc = 1;
-			op.nEnvCounter += nDecayInc;
+	}
+	case FM_ENV_DECAY: {
+		// Table 2-7: 3 dB per SL step, with SL=15 at 93 dB.
+		const int nSlThreshold = (op.btSl == 0x0F)? 992: op.btSl * 32;
+		if (op.nEnvLevel >= nSlThreshold) {
+			op.nEnvState = FM_ENV_SUSTAIN;
+			return;
 		}
+		// DR=0 → envelope stops (true "no decay"). KSR alone must not
+		// drive the rate.
+		if (op.btDr == 0) return;
+		nRate = op.btDr * 2 + nKsr;
+		if (nRate > 63) nRate = 63;
+		op.nEnvCounter += m_anFmEnvRateTable[nRate];
 		while (op.nEnvCounter >= (1 << 16)) {
 			op.nEnvCounter -= (1 << 16);
 			op.nEnvLevel++;
-			// Sustain level: per the YM2608 application manual
-			// (Table 2-7), SL bits D7..D4 carry weights 24/12/6/3 dB,
-			// i.e. 1 SL step = 3 dB. Our envelope unit is 96 dB / 1024
-			// ≈ 0.094 dB, so 1 SL step = 32 env units. SL=15 (all
-			// bits set) is a hardware special case that jumps from
-			// 42 dB to 93 dB (≈ 992 env units, ~"fully attenuated").
-			// (Earlier this code used SL*64 — wrongly assuming a 6 dB
-			// step — which made decay overshoot to half the intended
-			// sustain level.)
-			int nSlThreshold = (op.btSl == 0x0F)? 992: (op.btSl * 32);
 			if (op.nEnvLevel >= nSlThreshold) {
 				op.nEnvState = FM_ENV_SUSTAIN;
 				return;
 			}
 		}
 		break;
+	}
 	case FM_ENV_SUSTAIN:
 		// SR (= D2R) = 0 → "true sustain", envelope holds indefinitely
 		// at the sustain level. This is the most common piano patch
@@ -2598,10 +2065,7 @@ int CPC88Opna::ComputeFmKsr(int nChannel, int nOpIndex) {
 			if (op.btSr == 0) return;
 			nRate = op.btSr * 2 + nKsr;
 			if (nRate > 63) nRate = 63;
-			op.nEnvCounter += ScaleFmEnvRateInc(
-				m_anFmEnvRateTable[nRate],
-				"X88_FM_SUSTAIN_RATE_SCALE",
-				1.0);
+		op.nEnvCounter += m_anFmEnvRateTable[nRate];
 		while (op.nEnvCounter >= (1 << 16)) {
 			op.nEnvCounter -= (1 << 16);
 			op.nEnvLevel++;
@@ -2630,10 +2094,7 @@ int CPC88Opna::ComputeFmKsr(int nChannel, int nOpIndex) {
 			nRate = (op.btRr << 2) + 2 + nKsr;
 			if (nRate > 63) nRate = 63;
 			if (nRate < 2) return;
-			op.nEnvCounter += ScaleFmEnvRateInc(
-				m_anFmEnvRateTable[nRate],
-				"X88_FM_RELEASE_RATE_SCALE",
-				1.0);
+		op.nEnvCounter += m_anFmEnvRateTable[nRate];
 		while (op.nEnvCounter >= (1 << 16)) {
 			op.nEnvCounter -= (1 << 16);
 			op.nEnvLevel++;
@@ -2697,6 +2158,8 @@ static uint32_t ReadLe32(const uint8_t* p) {
 }
 
 enum {
+	ADPCM_TICK_MASTER_CLOCKS = 144,
+	ADPCM_CONTROL2_ROM    = 0x01,
 	ADPCM_STATUS_EOS      = 0x04,
 	ADPCM_STATUS_BRDY     = 0x08,
 	ADPCM_STATUS_ZERO     = 0x10,
@@ -2716,30 +2179,32 @@ void CPC88Opna::ResetAdpcmState() {
 	if (m_adpcm.vMemory.size() != ADPCM_MEMORY_SIZE) {
 		m_adpcm.vMemory.assign(ADPCM_MEMORY_SIZE, 0);
 	}
-	m_adpcm.vCpuFifo.clear();
+	// Default to the whole installed RAM until software writes LIMIT.
+	m_abtAdpcmRegisters[0x0C] = 0xFF;
+	m_abtAdpcmRegisters[0x0D] = 0xFF;
 	m_adpcm.btControl1 = 0;
 	m_adpcm.btControl2 = 0;
 	m_adpcm.btFlagControl = 0x1C;
+	m_adpcm.nTransferClocks = 0;
+	m_adpcm.btTransferFlag = 0;
+	m_adpcm.bMemoryReady = false;
 	m_adpcm.btStatus = 0;
 	m_adpcm.btIrqStatus = 0;
 	m_adpcm.nStartAddr = 0;
 	m_adpcm.nStopAddr = 0;
 	m_adpcm.nLimitAddr = ADPCM_MEMORY_SIZE - 1;
 	m_adpcm.nCurrentAddr = 0;
-	m_adpcm.nStepX16 = 1 << 16;
-	m_adpcm.nAccumX16 = 0;
+	m_adpcm.nDeltaN = 0;
 	m_adpcm.nPreviousSample = 0;
 	m_adpcm.nCurrentSample = 0;
-	m_adpcm.nLastOutputSample = 0;
-	m_adpcm.nFadeSample = 0;
-	m_adpcm.nFadeCounter = 0;
-	m_adpcm.nFadeTotal = 0;
 	m_adpcm.bPlaying = false;
 	m_adpcm.bExternal = false;
 	m_adpcm.bMemoryWrite = false;
 	m_adpcm.bMemoryRead = false;
 	m_adpcm.bHighNibble = true;
 	m_adpcm.bCpuStream = false;
+	m_adpcm.bCpuBytePending = false;
+	m_adpcm.nDummyReads = 0;
 	m_adpcm.bEndAfterByte = false;
 	m_adpcm.bTransferEnded = false;
 	m_adpcm.bTransferStarted = false;
@@ -2752,12 +2217,15 @@ void CPC88Opna::ResetAdpcmDecoder() {
 	m_adpcm.nDelta = 127;
 	m_adpcm.nPreviousSample = 0;
 	m_adpcm.nCurrentSample = 0;
+	m_adpcm.nPreviousTickSample = 0;
+	m_adpcm.nCurrentTickSample = 0;
 	m_adpcm.nLastOutputSample = 0;
 	m_adpcm.nFadeSample = 0;
 	m_adpcm.nFadeCounter = 0;
 	m_adpcm.nFadeTotal = 0;
 	m_adpcm.btDecodeByte = 0;
 	m_adpcm.nAccumX16 = 0;
+	m_adpcm.nPlaybackClockPhase = 0;
 	m_adpcm.bHighNibble = true;
 	m_adpcm.bHaveCurrentSample = false;
 }
@@ -2779,76 +2247,53 @@ void CPC88Opna::UpdateAdpcmAddresses() {
 	m_adpcm.nStartAddr = (nStart << nUnitShift) & (ADPCM_MEMORY_SIZE - 1);
 	m_adpcm.nStopAddr = ((nStop << nUnitShift) | nUnitMask) & (ADPCM_MEMORY_SIZE - 1);
 	m_adpcm.nLimitAddr = ((nLimit << nUnitShift) | nUnitMask) & (ADPCM_MEMORY_SIZE - 1);
-	if (m_adpcm.nLimitAddr < m_adpcm.nStopAddr) {
-		m_adpcm.nLimitAddr = ADPCM_MEMORY_SIZE - 1;
-	}
 	if ((m_adpcm.bMemoryWrite || m_adpcm.bMemoryRead) && !m_adpcm.bTransferStarted) {
 		m_adpcm.nCurrentAddr = m_adpcm.nStartAddr;
 		m_adpcm.bTransferEnded = false;
 	}
 }
 
-void CPC88Opna::UpdateAdpcmStep() {
-	uint32_t nDeltaN = ((uint32_t)m_abtAdpcmRegisters[0x0A] << 8) |
-		(uint32_t)m_abtAdpcmRegisters[0x09];
-	if (nDeltaN == 0) {
-		nDeltaN = 0x49BA;  // about 16 kHz from the manual's 55.5 kHz base.
-	}
-	if (m_nSampleRate <= 0) {
-		m_adpcm.nStepX16 = 1 << 16;
-		return;
-	}
-	const uint64_t nAdpcmBaseHzX16 = (8000000ULL << 16) / 144ULL;
-	uint64_t nStep = (uint64_t)nDeltaN * nAdpcmBaseHzX16 /
-		((uint64_t)m_nSampleRate << 16);
-	if (nStep == 0) nStep = 1;
-	if (nStep > 0x1000000ULL) nStep = 0x1000000ULL;
-	m_adpcm.nStepX16 = (uint32_t)nStep;
-}
-
 uint8_t CPC88Opna::ReadAdpcmStatus() {
-	uint8_t btTimerStatus = m_timerExpansionOpna.btStatus & 0x03;
-	btTimerStatus &= (uint8_t)~(m_adpcm.btFlagControl & 0x03);
-	return btTimerStatus | (m_adpcm.btStatus & 0x3C);
+	return ReadTimerStatus(m_timerExpansionOpna) | (m_adpcm.btStatus & 0x1C) |
+		(m_adpcm.bPlaying? ADPCM_STATUS_PCMBUSY: 0);
 }
 
-uint8_t CPC88Opna::ReadAdpcmData() {
-	int nAddress = 0;
-	if (m_nSoundBoardMode == SOUNDBOARD_OPNA) {
-		nAddress = m_anAddress[1] & 0xFF;
-	} else {
-		nAddress = m_nSoundBoard2AddressUpper & 0xFF;
-	}
+uint8_t CPC88Opna::ReadAdpcmData(int nAddress) {
+	// Only ADPCM-DATA and PCM-DATA are readable on the upper data port.
 	if (nAddress != 0x08) {
-		if (nAddress == 0x0F) {
-			return 0x80;
-		}
-		return m_abtAdpcmRegisters[nAddress];
+		return nAddress == 0x0F? 0x80: 0xFF;
 	}
 	uint8_t btData = 0x00;
-	if (m_adpcm.bMemoryRead && !m_adpcm.vMemory.empty()) {
-		m_adpcm.bTransferStarted = true;
-		btData = m_adpcm.vMemory[m_adpcm.nCurrentAddr % ADPCM_MEMORY_SIZE];
-		SetAdpcmStatusFlag(ADPCM_STATUS_BRDY);
-		if (m_adpcm.nCurrentAddr == m_adpcm.nStopAddr) {
-			m_adpcm.bTransferEnded = true;
-			SetAdpcmStatusFlag(ADPCM_STATUS_EOS, false);
+	if (m_adpcm.bMemoryRead && !m_adpcm.bTransferEnded && !m_adpcm.vMemory.empty()) {
+		if (m_adpcm.nDummyReads > 0) {
+			--m_adpcm.nDummyReads;
 		} else {
+			m_adpcm.bTransferStarted = true;
+			// The emulated board has no external ADPCM ROM. Use idle bus
+			// data for CPU transfers while keeping the read handshake.
+			btData = (m_adpcm.btControl2 & ADPCM_CONTROL2_ROM) != 0?
+				0xFF: m_adpcm.vMemory[m_adpcm.nCurrentAddr];
+			if (m_adpcm.nCurrentAddr == m_adpcm.nStopAddr) {
+				m_adpcm.bTransferEnded = true;
+				ScheduleAdpcmTransfer(ADPCM_STATUS_EOS);
+				return btData;
+			}
 			AdvanceAdpcmAddress();
 		}
+		// The final two bytes are read without waiting for BRDY (manual p. 53).
+		const bool bMoreReady = m_adpcm.nDummyReads > 0 ||
+			(m_adpcm.nCurrentAddr != m_adpcm.nStopAddr &&
+			 NextAdpcmAddress(m_adpcm.nCurrentAddr) != m_adpcm.nStopAddr);
+		ScheduleAdpcmTransfer(bMoreReady? ADPCM_STATUS_BRDY: 0);
 	}
 	return btData;
 }
 
-void CPC88Opna::SetAdpcmStatusFlag(uint8_t btFlag, bool bRaiseIrq) {
-	if ((btFlag == ADPCM_STATUS_EOS) && (m_adpcm.btFlagControl & 0x04)) return;
-	if ((btFlag == ADPCM_STATUS_BRDY) && (m_adpcm.btFlagControl & 0x08)) return;
-	if ((btFlag == ADPCM_STATUS_ZERO) && (m_adpcm.btFlagControl & 0x10)) return;
-	bool bNewFlag = ((m_adpcm.btStatus & btFlag) == 0);
-	m_adpcm.btStatus |= btFlag;
-	if (bRaiseIrq && bNewFlag) {
-		m_adpcm.btIrqStatus |= btFlag;
-	}
+void CPC88Opna::SetAdpcmStatusFlags(uint8_t btFlags) {
+	btFlags &= ~m_adpcm.btFlagControl;
+	if (btFlags == 0) return;
+	m_adpcm.btIrqStatus |= btFlags & ~m_adpcm.btStatus;
+	m_adpcm.btStatus |= btFlags;
 	RefreshInterruptRequest();
 }
 
@@ -2859,46 +2304,21 @@ void CPC88Opna::ClearAdpcmStatusFlag(uint8_t btFlag) {
 }
 
 void CPC88Opna::RefreshInterruptRequest() {
-	bool bRequest = false;
-	if ((m_nSoundBoardMode == SOUNDBOARD_OPN ||
+	const bool bInternalRequest =
+		(m_nSoundBoardMode == SOUNDBOARD_OPN ||
 		 m_nSoundBoardMode == SOUNDBOARD_OPN_OPNA) &&
-		((m_timerInternalOpn.btStatus & 0x03) != 0))
-	{
-		bRequest = true;
-	}
-	if ((m_nSoundBoardMode == SOUNDBOARD_OPNA ||
-		 m_nSoundBoardMode == SOUNDBOARD_OPN_OPNA) &&
-		(((m_timerExpansionOpna.btStatus & 0x03) &
-			~(m_adpcm.btFlagControl & 0x03)) != 0))
-	{
-		bRequest = true;
-	}
-	int nAdpcmIrqMask = GetAdpcmInterruptMask();
-	bool bExpansionTimerIrqSource =
-		(m_timerExpansionOpna.bTimerAActive && m_timerExpansionOpna.bTimerASetFlag) ||
-		(m_timerExpansionOpna.bTimerBActive && m_timerExpansionOpna.bTimerBSetFlag);
-	// PC-88 sound drivers commonly use the OPNA timer IRQ as the music
-	// clock and poll STATUS1 for ADPCM completion. Feeding EOS as an
-	// extra CPU sound interrupt in that state makes those drivers advance
-	// the music once per sample end. Still route ADPCM IRQs when the
-	// OPNA timers are not the active IRQ source, or when software masks
-	// both timer flags in $10 and is explicitly using ADPCM as the IRQ
-	// source.
-	bool bAdpcmIrqMayShareCpuLine =
-		!bExpansionTimerIrqSource ||
-		((m_adpcm.btFlagControl & 0x03) == 0x03);
-	if (nAdpcmIrqMask != 0 &&
-		bAdpcmIrqMayShareCpuLine &&
-		((m_adpcm.btIrqStatus & nAdpcmIrqMask) != 0))
-	{
-		bRequest = true;
-	}
-	UpdateInterruptRequest(bRequest);
+		(m_timerInternalOpn.btStatus & 0x03) != 0;
+	const bool bExpansionEnabled = m_nSoundBoardMode == SOUNDBOARD_OPNA ||
+		(m_nSoundBoardMode == SOUNDBOARD_OPN_OPNA && !m_bSoundBoard2InterruptMask);
+	const int nExpansionFlags = m_timerExpansionOpna.btStatus |
+		m_adpcm.btIrqStatus;
+	const bool bExpansionRequest = bExpansionEnabled &&
+		(nExpansionFlags & m_btOpnaModeIrq & 0x1F) != 0;
+	UpdateInterruptRequest(bInternalRequest || bExpansionRequest);
 }
 
 void CPC88Opna::StartAdpcmPlayback(bool bExternal) {
 	UpdateAdpcmAddresses();
-	UpdateAdpcmStep();
 	ResetAdpcmDecoder();
 	m_adpcm.bPlaying = true;
 	m_adpcm.bExternal = bExternal;
@@ -2911,30 +2331,29 @@ void CPC88Opna::StartAdpcmPlayback(bool bExternal) {
 	m_adpcm.bTransferStarted = false;
 	m_adpcm.nFadeCounter = 0;
 	m_adpcm.nFadeTotal = 0;
-	m_adpcm.btStatus |= ADPCM_STATUS_PCMBUSY;
-	SetAdpcmStatusFlag(ADPCM_STATUS_BRDY);
-	PrimeAdpcmInterpolator();
+	DecodeNextAdpcmSample();
 }
 
 void CPC88Opna::StopAdpcmPlayback(bool bSetEos) {
-	if (m_adpcm.bPlaying) {
-		int nDeclick = GetAdpcmDeclickSamples();
-		if ((nDeclick > 0) && (m_adpcm.nLastOutputSample != 0)) {
-			m_adpcm.nFadeSample = m_adpcm.nLastOutputSample;
-			m_adpcm.nFadeCounter = nDeclick;
-			m_adpcm.nFadeTotal = nDeclick;
-		}
+	if (m_adpcm.bPlaying && m_adpcm.nLastOutputSample != 0) {
+		m_adpcm.nFadeSample = m_adpcm.nLastOutputSample;
+		m_adpcm.nFadeCounter = kAdpcmDeclickSamples;
+		m_adpcm.nFadeTotal = kAdpcmDeclickSamples;
 	}
 	m_adpcm.bPlaying = false;
 	m_adpcm.bCpuStream = false;
+	m_adpcm.bCpuBytePending = false;
 	m_adpcm.bMemoryWrite = false;
 	m_adpcm.bMemoryRead = false;
 	m_adpcm.bEndAfterByte = false;
 	m_adpcm.bTransferEnded = false;
 	m_adpcm.bTransferStarted = false;
-	m_adpcm.btStatus &= ~ADPCM_STATUS_PCMBUSY;
+	m_adpcm.nTransferClocks = 0;
+	m_adpcm.btTransferFlag = 0;
+	m_adpcm.bMemoryReady = false;
+	ClearAdpcmStatusFlag(ADPCM_STATUS_BRDY);
 	if (bSetEos) {
-		SetAdpcmStatusFlag(ADPCM_STATUS_EOS);
+		SetAdpcmStatusFlags(ADPCM_STATUS_EOS);
 	} else {
 		RefreshInterruptRequest();
 	}
@@ -2950,7 +2369,9 @@ void CPC88Opna::WriteAdpcmRegister(int nAddress, uint8_t btData) {
 		{
 		uint8_t btPrevControl1 = m_adpcm.btControl1;
 		m_adpcm.btControl1 = btData;
-		if (btData & 0x01) {
+		// RESET applies to external memory, including when the same write
+		// clears MEM DATA to leave external playback or transfer mode.
+		if ((btData & 0x01) && ((btPrevControl1 | btData) & 0x20)) {
 			StopAdpcmPlayback(false);
 			int nFadeSample = m_adpcm.nFadeSample;
 			int nFadeCounter = m_adpcm.nFadeCounter;
@@ -2959,30 +2380,27 @@ void CPC88Opna::WriteAdpcmRegister(int nAddress, uint8_t btData) {
 			m_adpcm.nFadeSample = nFadeSample;
 			m_adpcm.nFadeCounter = nFadeCounter;
 			m_adpcm.nFadeTotal = nFadeTotal;
-			m_adpcm.vCpuFifo.clear();
 			return;
 		}
 		bool bStartEdge = ((btPrevControl1 & 0x80) == 0) &&
 			((btData & 0x80) != 0);
-		m_adpcm.bMemoryWrite = ((btData & 0x60) == 0x60);
-		m_adpcm.bMemoryRead = ((btData & 0x60) == 0x20);
-		if (m_adpcm.bMemoryWrite || m_adpcm.bMemoryRead) {
-			UpdateAdpcmAddresses();
-			m_adpcm.nCurrentAddr = m_adpcm.nStartAddr;
-			m_adpcm.bTransferEnded = false;
-			m_adpcm.bTransferStarted = false;
-			SetAdpcmStatusFlag(ADPCM_STATUS_BRDY);
-		}
-		if (bStartEdge && (btData & 0x20) && ((btData & 0x40) == 0)) {
-			StartAdpcmPlayback(true);
-		} else if ((btData & 0x80) == 0 && m_adpcm.bPlaying) {
+		if ((btData & 0x80) == 0) {
 			StopAdpcmPlayback(false);
-		} else if ((btData & 0x20) == 0) {
-			m_adpcm.bCpuStream = ((btData & 0x80) != 0) && ((btData & 0x40) == 0);
-			if (m_adpcm.bCpuStream) {
-				UpdateAdpcmStep();
-				SetAdpcmStatusFlag(ADPCM_STATUS_BRDY);
+			m_adpcm.bMemoryWrite = ((btData & 0x60) == 0x60);
+			m_adpcm.bMemoryRead = ((btData & 0x60) == 0x20);
+			if (m_adpcm.bMemoryWrite || m_adpcm.bMemoryRead) {
+				m_adpcm.nDummyReads = m_adpcm.bMemoryRead? 2: 0;
+				UpdateAdpcmAddresses();
+				m_adpcm.bMemoryReady = true;
+				SetAdpcmStatusFlags(ADPCM_STATUS_BRDY);
 			}
+		} else if (bStartEdge && (btData & 0x60) == 0x20) {
+			StopAdpcmPlayback(false);
+			StartAdpcmPlayback(true);
+		} else if (bStartEdge && (btData & 0x60) == 0) {
+			StopAdpcmPlayback(false);
+			m_adpcm.bCpuStream = true;
+			SetAdpcmStatusFlags(ADPCM_STATUS_BRDY);
 		}
 		}
 		break;
@@ -2996,29 +2414,33 @@ void CPC88Opna::WriteAdpcmRegister(int nAddress, uint8_t btData) {
 		break;
 	case 0x08:
 		if (m_adpcm.bMemoryWrite && !m_adpcm.vMemory.empty()) {
+			if (m_adpcm.bTransferEnded ||
+				(m_adpcm.btControl2 & ADPCM_CONTROL2_ROM) != 0)
+			{
+				break;
+			}
 			m_adpcm.bTransferStarted = true;
-			if (!m_adpcm.bTransferEnded) {
-				m_adpcm.vMemory[m_adpcm.nCurrentAddr % ADPCM_MEMORY_SIZE] = btData;
-				if (m_adpcm.nCurrentAddr == m_adpcm.nStopAddr) {
-					m_adpcm.bTransferEnded = true;
-				} else {
-					AdvanceAdpcmAddress();
-				}
+			m_adpcm.vMemory[m_adpcm.nCurrentAddr % ADPCM_MEMORY_SIZE] = btData;
+			if (m_adpcm.nCurrentAddr == m_adpcm.nStopAddr) {
+				m_adpcm.bTransferEnded = true;
+			} else {
+				AdvanceAdpcmAddress();
 			}
-			SetAdpcmStatusFlag(ADPCM_STATUS_BRDY);
-			if (m_adpcm.bTransferEnded) {
-				SetAdpcmStatusFlag(ADPCM_STATUS_EOS, false);
-			}
-		} else if (m_adpcm.bCpuStream) {
-			m_adpcm.vCpuFifo.push_back(btData);
+			// Each RAM write completes with BRDY, including the last byte.
+			ScheduleAdpcmTransfer(ADPCM_STATUS_BRDY |
+				(m_adpcm.bTransferEnded? ADPCM_STATUS_EOS: 0));
+		} else if (m_adpcm.bCpuStream && !m_adpcm.bCpuBytePending) {
+			m_adpcm.btCpuByte = btData;
+			m_adpcm.bCpuBytePending = true;
+			ClearAdpcmStatusFlag(ADPCM_STATUS_BRDY);
 			if (!m_adpcm.bPlaying) {
 				StartAdpcmPlayback(false);
 			}
-			SetAdpcmStatusFlag(ADPCM_STATUS_BRDY);
 		}
 		break;
 	case 0x09: case 0x0A:
-		UpdateAdpcmStep();
+		m_adpcm.nDeltaN = ((uint32_t)m_abtAdpcmRegisters[0x0A] << 8) |
+			m_abtAdpcmRegisters[0x09];
 		break;
 	case 0x10:
 		if (btData & 0x80) {
@@ -3043,9 +2465,10 @@ void CPC88Opna::WriteAdpcmRegister(int nAddress, uint8_t btData) {
 				m_adpcm.btIrqStatus &= ~ADPCM_STATUS_ZERO;
 			}
 			if (((btData & 0x08) == 0) &&
-				(m_adpcm.bCpuStream || m_adpcm.bMemoryWrite || m_adpcm.bMemoryRead))
+				((m_adpcm.bCpuStream && !m_adpcm.bPlaying) ||
+				 m_adpcm.bMemoryReady))
 			{
-				SetAdpcmStatusFlag(ADPCM_STATUS_BRDY);
+				SetAdpcmStatusFlags(ADPCM_STATUS_BRDY);
 			}
 			RefreshInterruptRequest();
 		}
@@ -3054,42 +2477,75 @@ void CPC88Opna::WriteAdpcmRegister(int nAddress, uint8_t btData) {
 }
 
 void CPC88Opna::AdvanceAdpcmAddress() {
-	if (m_adpcm.nCurrentAddr >= m_adpcm.nLimitAddr) {
-		m_adpcm.nCurrentAddr = 0;
-	} else {
-		m_adpcm.nCurrentAddr = (m_adpcm.nCurrentAddr + 1) % ADPCM_MEMORY_SIZE;
+	m_adpcm.nCurrentAddr = NextAdpcmAddress(m_adpcm.nCurrentAddr);
+}
+
+uint32_t CPC88Opna::NextAdpcmAddress(uint32_t nAddress) {
+	return nAddress == m_adpcm.nLimitAddr? 0: (nAddress + 1) % ADPCM_MEMORY_SIZE;
+}
+
+void CPC88Opna::ScheduleAdpcmTransfer(uint8_t btFlag) {
+	// Use one OPNA service interval for external memory completion.
+	// The application manual specifies the flag sequence, but not the
+	// latency of BRDY relative to a CPU bus access.
+	m_adpcm.nTransferClocks = btFlag != 0?
+		ADPCM_TICK_MASTER_CLOCKS * m_nBaseClock / OpnMasterClockMhz(true): 0;
+	m_adpcm.btTransferFlag = btFlag;
+	m_adpcm.bMemoryReady = false;
+	ClearAdpcmStatusFlag(ADPCM_STATUS_BRDY);
+}
+
+void CPC88Opna::AdvanceAdpcmTransfer(int nClock) {
+	if (m_adpcm.nTransferClocks == 0) return;
+	m_adpcm.nTransferClocks = (std::max)(0, m_adpcm.nTransferClocks - nClock);
+	if (m_adpcm.nTransferClocks == 0) {
+		const uint8_t btFlag = m_adpcm.btTransferFlag;
+		m_adpcm.btTransferFlag = 0;
+		m_adpcm.bMemoryReady = (btFlag & ADPCM_STATUS_BRDY) != 0;
+		SetAdpcmStatusFlags(btFlag);
 	}
 }
 
 bool CPC88Opna::FetchNextAdpcmByte(uint8_t& btData) {
 	if (m_adpcm.bExternal) {
+		if ((m_adpcm.btControl2 & ADPCM_CONTROL2_ROM) != 0) {
+			// End playback if the selected external ROM is absent.
+			StopAdpcmPlayback(true);
+			return false;
+		}
 		if (m_adpcm.vMemory.empty()) {
 			return false;
 		}
 		btData = m_adpcm.vMemory[m_adpcm.nCurrentAddr % ADPCM_MEMORY_SIZE];
 		if (m_adpcm.nCurrentAddr == m_adpcm.nStopAddr) {
-			if (m_adpcm.btControl1 & 0x10) {
-				m_adpcm.nCurrentAddr = m_adpcm.nStartAddr;
-			} else {
-				m_adpcm.bEndAfterByte = true;
-			}
+			m_adpcm.bEndAfterByte = true;
 		} else {
 			AdvanceAdpcmAddress();
 		}
 		return true;
 	}
-	if (m_adpcm.vCpuFifo.empty()) {
-		SetAdpcmStatusFlag(ADPCM_STATUS_BRDY);
+	if (!m_adpcm.bCpuBytePending) {
+		// An empty buffer is not another byte completion.
 		return false;
 	}
-	btData = m_adpcm.vCpuFifo.front();
-	m_adpcm.vCpuFifo.erase(m_adpcm.vCpuFifo.begin());
-	SetAdpcmStatusFlag(ADPCM_STATUS_BRDY);
+	btData = m_adpcm.btCpuByte;
+	m_adpcm.bCpuBytePending = false;
 	return true;
 }
 
-bool CPC88Opna::DecodeNextAdpcmSample(int& nSample) {
+bool CPC88Opna::DecodeNextAdpcmSample() {
 	if (m_adpcm.bHighNibble) {
+		// Finish interpolating the low nibble before EOS or the next loop.
+		if (m_adpcm.bEndAfterByte) {
+			if ((m_adpcm.btControl1 & 0x10) == 0) {
+				StopAdpcmPlayback(true);
+				return false;
+			}
+			m_adpcm.nCurrentAddr = m_adpcm.nStartAddr;
+			m_adpcm.nPredictor = 0;
+			m_adpcm.nDelta = 127;
+			m_adpcm.bEndAfterByte = false;
+		}
 		if (!FetchNextAdpcmByte(m_adpcm.btDecodeByte)) {
 			return false;
 		}
@@ -3098,26 +2554,10 @@ bool CPC88Opna::DecodeNextAdpcmSample(int& nSample) {
 	} else {
 		DecodeAdpcmNibble(m_adpcm.btDecodeByte & 0x0F);
 		m_adpcm.bHighNibble = true;
-		if (m_adpcm.bEndAfterByte) {
-			StopAdpcmPlayback(true);
+		if (m_adpcm.bCpuStream && !m_adpcm.bCpuBytePending) {
+			SetAdpcmStatusFlags(ADPCM_STATUS_BRDY);
 		}
 	}
-	nSample = m_adpcm.nPredictor;
-	return true;
-}
-
-bool CPC88Opna::PrimeAdpcmInterpolator() {
-	if (m_adpcm.bHaveCurrentSample) {
-		return true;
-	}
-	int nSample = 0;
-	m_adpcm.nPreviousSample = 0;
-	m_adpcm.nCurrentSample = 0;
-	m_adpcm.nAccumX16 = 0;
-	if (!DecodeNextAdpcmSample(nSample)) {
-		return false;
-	}
-	m_adpcm.nCurrentSample = nSample;
 	m_adpcm.bHaveCurrentSample = true;
 	return true;
 }
@@ -3138,6 +2578,34 @@ void CPC88Opna::DecodeAdpcmNibble(uint8_t btNibble) {
 	m_adpcm.nCurrentSample = m_adpcm.nPredictor;
 }
 
+void CPC88Opna::AdvanceAdpcmPlayback(int nClock) {
+	if (!m_adpcm.bPlaying || nClock <= 0 || m_nBaseClock <= 0) {
+		return;
+	}
+	const int nClocksPerTick =
+		ADPCM_TICK_MASTER_CLOCKS * m_nBaseClock / OpnMasterClockMhz(true);
+	const int64_t nElapsed = (int64_t)m_adpcm.nPlaybackClockPhase + nClock;
+	m_adpcm.nPlaybackClockPhase = (int)(nElapsed % nClocksPerTick);
+	int64_t nTicks = nElapsed / nClocksPerTick;
+	while (m_adpcm.bPlaying && nTicks-- > 0) {
+		m_adpcm.nAccumX16 += m_adpcm.nDeltaN;
+		if (m_adpcm.nAccumX16 >= (1u << 16)) {
+			m_adpcm.nAccumX16 -= 1u << 16;
+			m_adpcm.nPreviousSample = m_adpcm.nCurrentSample;
+			if (!DecodeNextAdpcmSample()) {
+				m_adpcm.nAccumX16 = 0;
+				if (m_adpcm.bExternal && m_adpcm.bPlaying) {
+					StopAdpcmPlayback(true);
+				}
+			}
+		}
+		m_adpcm.nPreviousTickSample = m_adpcm.nCurrentTickSample;
+		const int64_t nDelta = m_adpcm.nCurrentSample - m_adpcm.nPreviousSample;
+		m_adpcm.nCurrentTickSample = m_adpcm.nPreviousSample +
+			(int)((nDelta * m_adpcm.nAccumX16) >> 16);
+	}
+}
+
 void CPC88Opna::RenderAdpcmStereoSample(int& nLeft, int& nRight) {
 	nLeft = 0;
 	nRight = 0;
@@ -3146,9 +2614,10 @@ void CPC88Opna::RenderAdpcmStereoSample(int& nLeft, int& nRight) {
 	{
 		return;
 	}
-	if (m_bExpansionOpnaMute || !m_adpcm.bPlaying) {
-		if (!m_bExpansionOpnaMute && (m_adpcm.nFadeCounter > 0) &&
-			(m_adpcm.nFadeTotal > 0))
+	const bool bL = !m_bExpansionOpnaMute && (m_adpcm.btControl2 & 0x80) != 0;
+	const bool bR = !m_bExpansionOpnaMute && (m_adpcm.btControl2 & 0x40) != 0;
+	if (!m_adpcm.bPlaying) {
+		if ((m_adpcm.nFadeCounter > 0) && (m_adpcm.nFadeTotal > 0))
 		{
 			int nSample = (m_adpcm.nFadeSample * m_adpcm.nFadeCounter) /
 				m_adpcm.nFadeTotal;
@@ -3157,51 +2626,25 @@ void CPC88Opna::RenderAdpcmStereoSample(int& nLeft, int& nRight) {
 				m_adpcm.nFadeSample = 0;
 				m_adpcm.nFadeTotal = 0;
 			}
-			bool bL = (m_adpcm.btControl2 & 0x80) != 0;
-			bool bR = (m_adpcm.btControl2 & 0x40) != 0;
-			if (!bL && !bR) {
-				bL = bR = true;
-			}
 			if (bL) nLeft += nSample;
 			if (bR) nRight += nSample;
 		}
 		return;
 	}
-	if (!PrimeAdpcmInterpolator()) {
+	if (!m_adpcm.bHaveCurrentSample || m_nBaseClock <= 0) {
 		return;
 	}
-	int nFrac = (int)(m_adpcm.nAccumX16 & 0xFFFF);
-	int nInterp = m_adpcm.nPreviousSample +
-		(int)(((long long)(m_adpcm.nCurrentSample - m_adpcm.nPreviousSample) *
-			nFrac) >> 16);
-	m_adpcm.nAccumX16 += m_adpcm.nStepX16;
-	while (m_adpcm.bPlaying && (m_adpcm.nAccumX16 >= (1 << 16))) {
-		m_adpcm.nAccumX16 -= (1 << 16);
-		m_adpcm.nPreviousSample = m_adpcm.nCurrentSample;
-		int nNextSample = 0;
-		if (!DecodeNextAdpcmSample(nNextSample)) {
-			if (m_adpcm.bExternal) {
-				StopAdpcmPlayback(true);
-			}
-			break;
-		}
-		m_adpcm.nCurrentSample = nNextSample;
-	}
+	// Resample the native ADPCM output without advancing the decoder.
+	const int nClocksPerTick =
+		ADPCM_TICK_MASTER_CLOCKS * m_nBaseClock / OpnMasterClockMhz(true);
+	const int nDelta = m_adpcm.nCurrentTickSample - m_adpcm.nPreviousTickSample;
+	const int nInterp = m_adpcm.nPreviousTickSample +
+		nDelta * m_adpcm.nPlaybackClockPhase / nClocksPerTick;
 	int nLevel = m_abtAdpcmRegisters[0x0B];
-	int nSample = 0;
-	if (nLevel != 0) {
-		nSample = ScaleAudioSample(
-			(nInterp * nLevel) / (255 * 2),
-			GetAdpcmMixScale());
-	}
+	int nSample = ScaleAudioSample((nInterp * nLevel) / (255 * 2), kAdpcmMixGain);
 	m_adpcm.nLastOutputSample = nSample;
-	bool bL = (m_adpcm.btControl2 & 0x80) != 0;
-	bool bR = (m_adpcm.btControl2 & 0x40) != 0;
-	if (!bL && !bR) {
-		bL = bR = true;
-	}
-	if (bL) nLeft += nSample;
-	if (bR) nRight += nSample;
+	if (bL) nLeft = nSample;
+	if (bR) nRight = nSample;
 }
 
 void CPC88Opna::LoadRhythmSamples() {
@@ -3387,20 +2830,14 @@ void CPC88Opna::RenderRhythmStereoSample(int& nLeft, int& nRight) {
 		v.nPosX16 += v.nStepX16;
 		int nInstGain = (int)(v.btLevel & 0x1F);
 		int nTotalGain = (int)(m_btRhythmTotalLevel & 0x3F);
-		if (nInstGain == 0 || nTotalGain == 0) {
-			continue;
-		}
 		double dScale = RhythmInstrumentLevelToScale(nInstGain) *
 			RhythmTotalLevelToScale(nTotalGain) *
-			GetRhythmMixScale() * 0.5;
+			kRhythmMixGain * 0.5;
 		nSampleLeft = ScaleAudioSample(nSampleLeft, dScale);
 		nSampleRight = ScaleAudioSample(nSampleRight, dScale);
 		uint8_t btPan = v.btPan;
 		bool bL = (btPan & 0x80) != 0;
 		bool bR = (btPan & 0x40) != 0;
-		if (!bL && !bR) {
-			bL = bR = true;
-		}
 		if (bL) nLeft += nSampleLeft;
 		if (bR) nRight += nSampleRight;
 	}
@@ -3418,7 +2855,7 @@ int CPC88Opna::ComputeFmLfoPmDelta(const SFmOperator& op, int nPms,
 		return 0;
 	}
 	double dCents =
-		s_adPmsCents[nPms] * GetFmLfoPmScale() *
+		s_adPmsCents[nPms] * kOpnaLfoPitchScale *
 		(double)nLfoValue / 1024.0;
 	// For the small PMS range (max ±80 cents), the linearized pitch
 	// ratio is close enough and avoids a pow() in every operator call:
@@ -3495,6 +2932,7 @@ int CPC88Opna::RenderFmOperator(SFmOperator& op, int nModulation,
 		// table peak of 8192 supports useful values down to ~13
 		// octaves of right-shift; beyond that nLinear becomes 0
 		// anyway, so cutting off here is just a perf optimization.
+		op.nOutPrev = 0;
 		return 0;
 	}
 
@@ -3508,9 +2946,45 @@ int CPC88Opna::RenderFmOperator(SFmOperator& op, int nModulation,
 	return nOut;
 }
 
-void CPC88Opna::RenderFmStereoSample(int& nLeft, int& nRight) {
+void CPC88Opna::AdvanceFmSynthesis() {
+	std::copy_n(m_anFmResampleCurrent, 2, m_anFmResamplePrevious);
+	SynthesizeFmStereoSample(m_anFmResampleCurrent[0], m_anFmResampleCurrent[1]);
+}
+
+void CPC88Opna::RenderFmStereoSample(int& nLeft, int& nRight, bool bFmAlreadyClocked) {
+	if (m_nSampleRate == FM_SYNTH_RATE) {
+		if (bFmAlreadyClocked) {
+			nLeft = m_anFmResampleCurrent[0];
+			nRight = m_anFmResampleCurrent[1];
+		} else {
+			SynthesizeFmStereoSample(nLeft, nRight);
+		}
+		return;
+	}
+
+	// Delay and feedback history follow the synthesis clock. Interpolate
+	// the finished FM signal at the audio output clock.
+	m_nFmResamplePhase += FM_SYNTH_RATE;
+	if (bFmAlreadyClocked) {
+		m_nFmResamplePhase %= m_nSampleRate;
+	} else {
+		while (m_nFmResamplePhase >= m_nSampleRate) {
+			m_nFmResamplePhase -= m_nSampleRate;
+			AdvanceFmSynthesis();
+		}
+	}
+	nLeft = m_anFmResamplePrevious[0] +
+		(int)((m_anFmResampleCurrent[0] - m_anFmResamplePrevious[0]) *
+			m_nFmResamplePhase / m_nSampleRate);
+	nRight = m_anFmResamplePrevious[1] +
+		(int)((m_anFmResampleCurrent[1] - m_anFmResamplePrevious[1]) *
+			m_nFmResamplePhase / m_nSampleRate);
+}
+
+void CPC88Opna::SynthesizeFmStereoSample(int& nLeft, int& nRight) {
 	nLeft = 0;
 	nRight = 0;
+	int nInternalMix = 0;
 	AdvanceOpnaLfo();
 	for (int nCh = 0; nCh < FM_CHANNEL_COUNT; nCh++) {
 		int nChOut = RenderFmChannel(nCh);
@@ -3530,8 +3004,7 @@ void CPC88Opna::RenderFmStereoSample(int& nLeft, int& nRight) {
 			if (m_bInternalOpnMute) {
 				continue;
 			}
-			nLeft += nChOut;
-			nRight += nChOut;
+			nInternalMix += nChOut;
 		} else if (bExpansion) {
 			if ((m_nSoundBoardMode != SOUNDBOARD_OPNA) &&
 				(m_nSoundBoardMode != SOUNDBOARD_OPN_OPNA))
@@ -3541,141 +3014,18 @@ void CPC88Opna::RenderFmStereoSample(int& nLeft, int& nRight) {
 			if (m_bExpansionOpnaMute) {
 				continue;
 			}
+			if (nCh >= EXPANSION_FM_CHANNEL_BASE + 3 &&
+				(m_btOpnaModeIrq & 0x80) == 0) continue;
 			uint8_t btPan = m_aFmCh[nCh].btPan;
 			bool bL = (btPan & 0x80) != 0;
 			bool bR = (btPan & 0x40) != 0;
-			if (!bL && !bR) {
-				bL = bR = true;
-			}
 			if (bL) nLeft += nChOut;
 			if (bR) nRight += nChOut;
 		}
 	}
-	nLeft >>= 1;
-	nRight >>= 1;
-}
-
-// produce one mono FM sample by mixing all channels
-
-int CPC88Opna::RenderFmSample() {
-	int anChOut[FM_CHANNEL_COUNT] = { 0, 0, 0 };
-	int nMix = 0;
-	AdvanceOpnaLfo();
-	for (int nCh = 0; nCh < FM_CHANNEL_COUNT; nCh++) {
-		// Always run RenderFmChannel so envelopes / phase / state stay
-		// coherent across mute toggles. Suppress only the contribution
-		// to the mix when this channel is muted.
-		// RenderFmChannel returns the channel's per-sample mono output
-		// at full operator amplitude (peak ≈ ±8192 per op since the
-		// 14-bit op output extension). Modulation feed-forward inside
-		// RenderFmChannel uses the full amplitude — only the FINAL
-		// mix value is right-shifted below to keep the section's int16
-		// output in range without halving the per-op modulation index.
-		anChOut[nCh] = RenderFmChannel(nCh);
-		if (!m_abFmChMute[nCh]) {
-			nMix += anChOut[nCh];
-		}
-	}
-	// Halve the FM section's contribution to compensate for the doubled
-	// per-op output amplitude (4096 → 8192). The shift here, not inside
-	// the channel render path, preserves the original modulation index
-	// for the modulator chain while keeping the final mix at the same
-	// dynamic range as before the 14-bit extension.
-	nMix >>= 1;
-	// DEBUG: comprehensive status dump emitted to stderr every 0.25 sec
-	// when X88_FM_DEBUG=1. Output covers every parameter that the FM
-	// renderer reads — algorithm, feedback, F-Number/Block, and per-op
-	// (KeyOn, AR/DR/SR/RR/SL/KS/MUL/DT/TL, SSG-EG, env state/level,
-	// inversion flag) — plus per-channel mute and contribution to the
-	// final mix. The intent is "dump everything you'd need to reproduce
-	// the same audio in another emulator".
-	{
-		static int s_check = -1;
-		static bool s_enabled = false;
-		if (s_check < 0) {
-			s_check = 1;
-			const char* p = getenv("X88_FM_DEBUG");
-			s_enabled = (p != NULL) && (*p != '\0') && (*p != '0');
-		}
-		if (s_enabled) {
-			static int s_sampleCount = 0;
-			static int s_nonZeroCount = 0;
-			static int s_lastReport = 0;
-			static int s_minSample = 0;
-			static int s_maxSample = 0;
-			static long long s_sumAbs = 0;
-			static long long s_sumAbsCh[FM_CHANNEL_COUNT] = { 0, 0, 0 };
-			static int s_minCh[FM_CHANNEL_COUNT] = { 0, 0, 0 };
-			static int s_maxCh[FM_CHANNEL_COUNT] = { 0, 0, 0 };
-			s_sampleCount++;
-			if (nMix != 0) s_nonZeroCount++;
-			if (nMix < s_minSample) s_minSample = nMix;
-			if (nMix > s_maxSample) s_maxSample = nMix;
-			s_sumAbs += (nMix < 0)? -nMix: nMix;
-			for (int c = 0; c < FM_CHANNEL_COUNT; c++) {
-				int v = anChOut[c];
-				s_sumAbsCh[c] += (v < 0)? -v: v;
-				if (v < s_minCh[c]) s_minCh[c] = v;
-				if (v > s_maxCh[c]) s_maxCh[c] = v;
-			}
-			if (s_sampleCount - s_lastReport >= 11025) {
-				int nReportFrames = s_sampleCount - s_lastReport;
-				int nMeanAbs = (int)(s_sumAbs / nReportFrames);
-				s_lastReport = s_sampleCount;
-				extern int g_nFmTotalWrites;
-				extern int g_nOpnTotalWrites;
-				fprintf(stderr,
-					"\n========== [FM dump @ s=%d (~%.2fs)] ==========\n"
-					"writes: opn_total=%d fm_total=%d  mix: nz=%d min=%d max=%d meanAbs=%d\n"
-					"section mute: FM=%c SSG=%c\n",
-					s_sampleCount, (double)s_sampleCount / 44100.0,
-					g_nOpnTotalWrites, g_nFmTotalWrites,
-					s_nonZeroCount, s_minSample, s_maxSample, nMeanAbs,
-					m_bFmMute? 'M': '.', m_bSsgMute? 'M': '.');
-				static const char* kStateStr[5] = {
-					"OFF", "ATK", "DEC", "SUS", "REL"
-				};
-				for (int c = 0; c < FM_CHANNEL_COUNT; c++) {
-					const SFmChannel& ch = m_aFmCh[c];
-					int nMeanCh = (int)(s_sumAbsCh[c] / nReportFrames);
-					fprintf(stderr,
-						"FM ch%d %s ALGO=%d FB=%d FNum=%4d Blk=%d "
-						"contrib: min=%d max=%d meanAbs=%d\n",
-						c + 1,
-						m_abFmChMute[c]? "[MUTE]": "      ",
-						ch.btAlgo, ch.btFb,
-						ch.wFnum, ch.btBlock,
-						s_minCh[c], s_maxCh[c], nMeanCh);
-					for (int o = 0; o < FM_OP_PER_CHANNEL; o++) {
-						const SFmOperator& op = ch.aOp[o];
-						int nState = op.nEnvState;
-						if (nState < 0 || nState > 4) nState = 0;
-						fprintf(stderr,
-							"  OP%d %s TL=%3d AR=%2d DR=%2d SR=%2d RR=%2d SL=%2d "
-							"KS=%d MUL=%2d DT=%d  ssgEG=%X%s  env=%4d %s\n",
-							o + 1,
-							op.bKeyOn? "ON ": "off",
-							op.btTl, op.btAr, op.btDr, op.btSr, op.btRr, op.btSl,
-							op.btKs, op.btMul, op.btDt,
-							op.btSsgEg,
-							op.bSsgEgInverted? "i": " ",
-							op.nEnvLevel, kStateStr[nState]);
-					}
-				}
-				fflush(stderr);
-				s_nonZeroCount = 0;
-				s_minSample = 0;
-				s_maxSample = 0;
-				s_sumAbs = 0;
-				for (int c = 0; c < FM_CHANNEL_COUNT; c++) {
-					s_sumAbsCh[c] = 0;
-					s_minCh[c] = 0;
-					s_maxCh[c] = 0;
-				}
-			}
-		}
-	}
-	return nMix;
+	const int nOpn = ScaleAudioSample(nInternalMix >> 1, kOpnMixGain);
+	nLeft = ScaleAudioSample(nLeft >> 1, kOpnaMixGain) + nOpn;
+	nRight = ScaleAudioSample(nRight >> 1, kOpnaMixGain) + nOpn;
 }
 
 // produce one channel's mono sample using its current algorithm
@@ -3700,8 +3050,7 @@ int CPC88Opna::RenderFmChannel(int nChannel) {
 
 	// Advance envelopes for all 4 operators of this channel.
 	for (int nOp = 0; nOp < FM_OP_PER_CHANNEL; nOp++) {
-		AdvanceFmEnvelope(ch.aOp[nOp], ComputeFmKsr(nChannel, nOp),
-			ch.btAlgo, ch.btFb);
+		AdvanceFmEnvelope(ch.aOp[nOp], ComputeFmKsr(nChannel, nOp));
 	}
 
 	// OP1 self-feedback: sum of the two most recent OP1 outputs,
@@ -3722,7 +3071,6 @@ int CPC88Opna::RenderFmChannel(int nChannel) {
 	if (ch.btFb > 0) {
 		int nSum = ch.anFeedback[0] + ch.anFeedback[1];
 		nFbMod = nSum >> (10 - ch.btFb);
-		nFbMod = ScaleFmFeedbackInput(nFbMod);
 	}
 
 	// Operator outputs in physical OP1..OP4 order.
@@ -3731,10 +3079,17 @@ int CPC88Opna::RenderFmChannel(int nChannel) {
 
 	// OP1 always uses feedback as its modulation input. We compute it
 	// first because most algorithms feed its output into other ops.
+	const int nPrevOp1Out = ch.anFeedback[0];
+	const int nPrevOp2Out = ch.aOp[1].nOutPrev;
 	nOp1Out = RenderFmOperator(ch.aOp[0], nFbMod, anPm[0], anAm[0]);
 	// Update feedback history (FIFO of length 2).
-	ch.anFeedback[1] = ch.anFeedback[0];
+	ch.anFeedback[1] = nPrevOp1Out;
 	ch.anFeedback[0] = nOp1Out;
+
+	// YM2203 and YM2608 output probes match when OP1 is routed from
+	// the previous synthesis step, including when it is a carrier.
+	// OP3 uses the previous OP2 output. OP4 uses the current OP2/OP3
+	// output when they feed it directly.
 
 	// Op→op modulation inputs are shifted right by 1 to match the
 	// standard YM2203 modulation depth. Op output peak is ±8192
@@ -3747,49 +3102,49 @@ int CPC88Opna::RenderFmChannel(int nChannel) {
 	switch (ch.btAlgo) {
 	case 0:
 		// OP1 → OP2 → OP3 → OP4 → out  (serial 4-op)
-		nOp2Out = RenderFmOperator(ch.aOp[1], ScaleFmModInput(nOp1Out >> 1, ch.btAlgo), anPm[1], anAm[1]);
-		nOp3Out = RenderFmOperator(ch.aOp[2], ScaleFmModInput(nOp2Out >> 1, ch.btAlgo), anPm[2], anAm[2]);
-		nOp4Out = RenderFmOperator(ch.aOp[3], ScaleFmModInput(nOp3Out >> 1, ch.btAlgo), anPm[3], anAm[3]);
+		nOp2Out = RenderFmOperator(ch.aOp[1], nPrevOp1Out >> 1, anPm[1], anAm[1]);
+		nOp3Out = RenderFmOperator(ch.aOp[2], nPrevOp2Out >> 1, anPm[2], anAm[2]);
+		nOp4Out = RenderFmOperator(ch.aOp[3], nOp3Out >> 1, anPm[3], anAm[3]);
 		nMix = nOp4Out;
 		break;
 	case 1:
 		// (OP1 + OP2) → OP3 → OP4 → out  (parallel mods, serial out)
 		nOp2Out = RenderFmOperator(ch.aOp[1], 0, anPm[1], anAm[1]);
-		nOp3Out = RenderFmOperator(ch.aOp[2], ScaleFmModInput((nOp1Out + nOp2Out) >> 1, ch.btAlgo), anPm[2], anAm[2]);
-		nOp4Out = RenderFmOperator(ch.aOp[3], ScaleFmModInput(nOp3Out >> 1, ch.btAlgo), anPm[3], anAm[3]);
+		nOp3Out = RenderFmOperator(ch.aOp[2], (nPrevOp1Out + nPrevOp2Out) >> 1, anPm[2], anAm[2]);
+		nOp4Out = RenderFmOperator(ch.aOp[3], nOp3Out >> 1, anPm[3], anAm[3]);
 		nMix = nOp4Out;
 		break;
 	case 2:
 		// (OP1 + (OP2 → OP3)) → OP4 → out
 		nOp2Out = RenderFmOperator(ch.aOp[1], 0, anPm[1], anAm[1]);
-		nOp3Out = RenderFmOperator(ch.aOp[2], ScaleFmModInput(nOp2Out >> 1, ch.btAlgo), anPm[2], anAm[2]);
-		nOp4Out = RenderFmOperator(ch.aOp[3], ScaleFmModInput((nOp1Out + nOp3Out) >> 1, ch.btAlgo), anPm[3], anAm[3]);
+		nOp3Out = RenderFmOperator(ch.aOp[2], nPrevOp2Out >> 1, anPm[2], anAm[2]);
+		nOp4Out = RenderFmOperator(ch.aOp[3], (nPrevOp1Out + nOp3Out) >> 1, anPm[3], anAm[3]);
 		nMix = nOp4Out;
 		break;
 	case 3:
 		// ((OP1 → OP2) + OP3) → OP4 → out
-		nOp2Out = RenderFmOperator(ch.aOp[1], ScaleFmModInput(nOp1Out >> 1, ch.btAlgo), anPm[1], anAm[1]);
+		nOp2Out = RenderFmOperator(ch.aOp[1], nPrevOp1Out >> 1, anPm[1], anAm[1]);
 		nOp3Out = RenderFmOperator(ch.aOp[2], 0, anPm[2], anAm[2]);
-		nOp4Out = RenderFmOperator(ch.aOp[3], ScaleFmModInput((nOp2Out + nOp3Out) >> 1, ch.btAlgo), anPm[3], anAm[3]);
+		nOp4Out = RenderFmOperator(ch.aOp[3], (nOp2Out + nOp3Out) >> 1, anPm[3], anAm[3]);
 		nMix = nOp4Out;
 		break;
 	case 4:
 		// (OP1 → OP2☆) + (OP3 → OP4☆)  (two 2-op chains, both heard)
-		nOp2Out = RenderFmOperator(ch.aOp[1], ScaleFmModInput(nOp1Out >> 1, ch.btAlgo), anPm[1], anAm[1]);
+		nOp2Out = RenderFmOperator(ch.aOp[1], nPrevOp1Out >> 1, anPm[1], anAm[1]);
 		nOp3Out = RenderFmOperator(ch.aOp[2], 0, anPm[2], anAm[2]);
-		nOp4Out = RenderFmOperator(ch.aOp[3], ScaleFmModInput(nOp3Out >> 1, ch.btAlgo), anPm[3], anAm[3]);
+		nOp4Out = RenderFmOperator(ch.aOp[3], nOp3Out >> 1, anPm[3], anAm[3]);
 		nMix = nOp2Out + nOp4Out;
 		break;
 	case 5:
 		// OP1 → {OP2☆, OP3☆, OP4☆}  (1 modulator, 3 carriers)
-		nOp2Out = RenderFmOperator(ch.aOp[1], ScaleFmModInput(nOp1Out >> 1, ch.btAlgo), anPm[1], anAm[1]);
-		nOp3Out = RenderFmOperator(ch.aOp[2], ScaleFmModInput(nOp1Out >> 1, ch.btAlgo), anPm[2], anAm[2]);
-		nOp4Out = RenderFmOperator(ch.aOp[3], ScaleFmModInput(nOp1Out >> 1, ch.btAlgo), anPm[3], anAm[3]);
+		nOp2Out = RenderFmOperator(ch.aOp[1], nPrevOp1Out >> 1, anPm[1], anAm[1]);
+		nOp3Out = RenderFmOperator(ch.aOp[2], nPrevOp1Out >> 1, anPm[2], anAm[2]);
+		nOp4Out = RenderFmOperator(ch.aOp[3], nPrevOp1Out >> 1, anPm[3], anAm[3]);
 		nMix = nOp2Out + nOp3Out + nOp4Out;
 		break;
 	case 6:
 		// (OP1 → OP2☆) + OP3☆ + OP4☆
-		nOp2Out = RenderFmOperator(ch.aOp[1], ScaleFmModInput(nOp1Out >> 1, ch.btAlgo), anPm[1], anAm[1]);
+		nOp2Out = RenderFmOperator(ch.aOp[1], nPrevOp1Out >> 1, anPm[1], anAm[1]);
 		nOp3Out = RenderFmOperator(ch.aOp[2], 0, anPm[2], anAm[2]);
 		nOp4Out = RenderFmOperator(ch.aOp[3], 0, anPm[3], anAm[3]);
 		nMix = nOp2Out + nOp3Out + nOp4Out;
@@ -3800,9 +3155,20 @@ int CPC88Opna::RenderFmChannel(int nChannel) {
 		nOp2Out = RenderFmOperator(ch.aOp[1], 0, anPm[1], anAm[1]);
 		nOp3Out = RenderFmOperator(ch.aOp[2], 0, anPm[2], anAm[2]);
 		nOp4Out = RenderFmOperator(ch.aOp[3], 0, anPm[3], anAm[3]);
-		nMix = nOp1Out + nOp2Out + nOp3Out + nOp4Out;
+		nMix = nPrevOp1Out + nOp2Out + nOp3Out + nOp4Out;
 		break;
 	}
 
+	// Keep a short CSM pulse visible to at least one FM synthesis step.
+	// Timer A can both assert and release it between consecutive samples.
+	const int nChannelBase = bExpansion? EXPANSION_FM_CHANNEL_BASE:
+		INTERNAL_FM_CHANNEL_BASE;
+	if (nChannel == nChannelBase + 2) {
+		STimerState& state = bExpansion? m_timerExpansionOpna: m_timerInternalOpn;
+		if (state.bCsmAttackPending) {
+			state.bCsmAttackPending = false;
+			if (state.nCsmKeyOffClocksX2 == 0) OnCsmKeyRelease(nChannelBase);
+		}
+	}
 	return nMix;
 }

@@ -40,6 +40,24 @@ CPC88Calendar* CPC88Z80Main::m_pCalendar;
 // OPNA
 
 CPC88Opna* CPC88Z80Main::m_pOpna;
+int CPC88Z80Main::m_nSoundClocksInBatch = -1;
+
+void CPC88Z80Main::AdvanceSoundClockTo(int nClock) {
+	if (m_nSoundClocksInBatch >= 0 && nClock > m_nSoundClocksInBatch) {
+		const int nElapsed = nClock - m_nSoundClocksInBatch;
+		m_nSoundClocksInBatch = nClock;
+		Opna().PassClock(nElapsed);
+	}
+}
+
+int CPC88Z80Main::ExecuteWithSoundClock(int nOpCodeCount) {
+	m_nSoundClocksInBatch = 0;
+	const int nClock = nOpCodeCount == 1? ExecuteOneOpCode():
+		ExecuteMultiOpCode(nOpCodeCount, AdvanceSoundClockTo);
+	AdvanceSoundClockTo(nClock);
+	m_nSoundClocksInBatch = -1;
+	return nClock;
+}
 
 // PPI
 
@@ -52,34 +70,6 @@ CPC88Pcg* CPC88Z80Main::m_pPcg;
 // parallel device
 
 CParallelDevice* CPC88Z80Main::m_pParallelDevice;
-
-static void LogSoundIO(char chAccess, int nAddress, int nData) {
-	static bool s_bChecked = false;
-	static FILE* s_fp = NULL;
-	static unsigned long long s_nSeq = 0;
-	if (!s_bChecked) {
-		s_bChecked = true;
-		const char* pszPath = getenv("X88_SOUND_IO_LOG");
-		if ((pszPath != NULL) && (*pszPath != '\0')) {
-			s_fp = fopen(pszPath, "wb");
-			if (s_fp != NULL) {
-				fprintf(s_fp,
-					"# X88000M sound I/O log\n"
-					"# columns: seq,access,port,data,soundboard\n");
-			}
-		}
-	}
-	if (s_fp == NULL) {
-		return;
-	}
-	fprintf(s_fp, "%llu,%c,%02X,%02X,%d\n",
-		s_nSeq++,
-		chAccess,
-		nAddress & 0xFF,
-		nData & 0xFF,
-		CPC88Opna::GetSoundBoardMode());
-	fflush(s_fp);
-}
 
 // memory
 
@@ -2701,135 +2691,125 @@ void CPC88Z80Main::WriteIO_40(int /*nAddress*/, uint8_t btData) {
 // I/O port 44 read
 
 uint8_t CPC88Z80Main::ReadIO_44(int /*nAddress*/) {
-	uint8_t btData = Opna().ReadStatus();
-	LogSoundIO('R', 0x44, btData);
-	return btData;
+	AdvanceSoundClockTo(GetExecClock());
+	return Opna().ReadStatus();
 }
 
 // I/O port 44 write
 
 void CPC88Z80Main::WriteIO_44(int /*nAddress*/, uint8_t btData) {
-	LogSoundIO('W', 0x44, btData);
+	AdvanceSoundClockTo(GetExecClock());
 	Opna().WriteAddress(btData);
 }
 
 // I/O port 45 read
 
 uint8_t CPC88Z80Main::ReadIO_45(int /*nAddress*/) {
-	uint8_t btData = Opna().ReadData();
-	LogSoundIO('R', 0x45, btData);
-	return btData;
+	AdvanceSoundClockTo(GetExecClock());
+	return Opna().ReadData();
 }
 
 // I/O port 45 write
 
 void CPC88Z80Main::WriteIO_45(int /*nAddress*/, uint8_t btData) {
-	LogSoundIO('W', 0x45, btData);
+	AdvanceSoundClockTo(GetExecClock());
 	Opna().WriteData(btData);
 }
 
 // I/O port 46 read
 
 uint8_t CPC88Z80Main::ReadIO_46(int /*nAddress*/) {
-	uint8_t btData = Opna().ReadStatusUpper();
-	LogSoundIO('R', 0x46, btData);
-	return btData;
+	AdvanceSoundClockTo(GetExecClock());
+	return Opna().ReadStatusUpper();
 }
 
 // I/O port 46 write
 
 void CPC88Z80Main::WriteIO_46(int /*nAddress*/, uint8_t btData) {
-	LogSoundIO('W', 0x46, btData);
+	AdvanceSoundClockTo(GetExecClock());
 	Opna().WriteAddressUpper(btData);
 }
 
 // I/O port 47 read
 
 uint8_t CPC88Z80Main::ReadIO_47(int /*nAddress*/) {
-	uint8_t btData = Opna().ReadDataUpper();
-	LogSoundIO('R', 0x47, btData);
-	return btData;
+	AdvanceSoundClockTo(GetExecClock());
+	return Opna().ReadDataUpper();
 }
 
 // I/O port 47 write
 
 void CPC88Z80Main::WriteIO_47(int /*nAddress*/, uint8_t btData) {
-	LogSoundIO('W', 0x47, btData);
+	AdvanceSoundClockTo(GetExecClock());
 	Opna().WriteDataUpper(btData);
 }
 
 // I/O port A8 read
 
 uint8_t CPC88Z80Main::ReadIO_A8(int /*nAddress*/) {
-	uint8_t btData = Opna().ReadStatusSoundBoard2();
-	LogSoundIO('R', 0xA8, btData);
-	return btData;
+	AdvanceSoundClockTo(GetExecClock());
+	return Opna().ReadStatusSoundBoard2();
 }
 
 // I/O port A8 write
 
 void CPC88Z80Main::WriteIO_A8(int /*nAddress*/, uint8_t btData) {
-	LogSoundIO('W', 0xA8, btData);
+	AdvanceSoundClockTo(GetExecClock());
 	Opna().WriteAddressSoundBoard2(btData);
 }
 
 // I/O port A9 read
 
 uint8_t CPC88Z80Main::ReadIO_A9(int /*nAddress*/) {
-	uint8_t btData = Opna().ReadDataSoundBoard2();
-	LogSoundIO('R', 0xA9, btData);
-	return btData;
+	AdvanceSoundClockTo(GetExecClock());
+	return Opna().ReadDataSoundBoard2();
 }
 
 // I/O port A9 write
 
 void CPC88Z80Main::WriteIO_A9(int /*nAddress*/, uint8_t btData) {
-	LogSoundIO('W', 0xA9, btData);
+	AdvanceSoundClockTo(GetExecClock());
 	Opna().WriteDataSoundBoard2(btData);
 }
 
 // I/O port AA read
 
 uint8_t CPC88Z80Main::ReadIO_AA(int /*nAddress*/) {
-	uint8_t btData = 0xFF;
-	LogSoundIO('R', 0xAA, btData);
-	return btData;
+	return 0xFF;
 }
 
 // I/O port AA write
 
 void CPC88Z80Main::WriteIO_AA(int /*nAddress*/, uint8_t btData) {
-	LogSoundIO('W', 0xAA, btData);
+	AdvanceSoundClockTo(GetExecClock());
 	Opna().WriteSoundBoard2InterruptMask(btData);
 }
 
 // I/O port AC read
 
 uint8_t CPC88Z80Main::ReadIO_AC(int /*nAddress*/) {
-	uint8_t btData = Opna().ReadStatusSoundBoard2Upper();
-	LogSoundIO('R', 0xAC, btData);
-	return btData;
+	AdvanceSoundClockTo(GetExecClock());
+	return Opna().ReadStatusSoundBoard2Upper();
 }
 
 // I/O port AC write
 
 void CPC88Z80Main::WriteIO_AC(int /*nAddress*/, uint8_t btData) {
-	LogSoundIO('W', 0xAC, btData);
+	AdvanceSoundClockTo(GetExecClock());
 	Opna().WriteAddressSoundBoard2Upper(btData);
 }
 
 // I/O port AD read
 
 uint8_t CPC88Z80Main::ReadIO_AD(int /*nAddress*/) {
-	uint8_t btData = Opna().ReadDataSoundBoard2Upper();
-	LogSoundIO('R', 0xAD, btData);
-	return btData;
+	AdvanceSoundClockTo(GetExecClock());
+	return Opna().ReadDataSoundBoard2Upper();
 }
 
 // I/O port AD write
 
 void CPC88Z80Main::WriteIO_AD(int /*nAddress*/, uint8_t btData) {
-	LogSoundIO('W', 0xAD, btData);
+	AdvanceSoundClockTo(GetExecClock());
 	Opna().WriteDataSoundBoard2Upper(btData);
 }
 

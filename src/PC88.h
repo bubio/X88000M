@@ -436,42 +436,40 @@ public:
 	static uint8_t PcgCurTextFontRomGet(int nAddress);
 	// execute main CPU 1 OP code
 	static int ExecuteOneOpCodeMain() {
-		int nClock = Z80Main().ExecuteOneOpCode();
+		int nClock = Z80Main().ExecuteWithSoundClock(1);
 		Crtc().PassClock(nClock);
 		Usart().PassClock(nClock);
 		Timer().PassClock(nClock);
 		Calendar().PassClock(nClock);
-		Opna().PassClock(nClock);
 		return nClock;
 	}
 	// execute main CPU 1OP code(VRAM wait)
 	static int ExecuteOneOpCodeMainVWait() {
-		int nClock = Z80Main().ExecuteOneOpCode();
+		int nClock = Z80Main().ExecuteWithSoundClock(1);
 		Crtc().PassClockVWait(nClock);
 		Usart().PassClock(nClock);
 		Timer().PassClock(nClock);
 		Calendar().PassClock(nClock);
-		Opna().PassClock(nClock);
 		return nClock;
 	}
 	// execute main CPU multi OP code
 	static int ExecuteMultiOpCodeMain() {
-		int nClock = Z80Main().ExecuteMultiOpCode(MULTI_OP_CODE_COUNT);
+		int nClock = Z80Main().ExecuteWithSoundClock(MULTI_OP_CODE_COUNT);
 		Crtc().PassClock(nClock);
 		Usart().PassClock(nClock);
 		Timer().PassClock(nClock);
 		Calendar().PassClock(nClock);
-		Opna().PassClock(nClock);
 		return nClock;
 	}
 	// execute main CP multi OP code(VRAMwait)
 	static int ExecuteMultiOpCodeMainVWait() {
-		int nClock = Z80Main().ExecuteMultiOpCode(MULTI_OP_CODE_COUNT);
-		nClock += Crtc().PassClockVWait(nClock);
+		int nClock = Z80Main().ExecuteWithSoundClock(MULTI_OP_CODE_COUNT);
+		const int nWaitClock = Crtc().PassClockVWait(nClock);
+		nClock += nWaitClock;
 		Usart().PassClock(nClock);
 		Timer().PassClock(nClock);
 		Calendar().PassClock(nClock);
-		Opna().PassClock(nClock);
+		Opna().PassClock(nWaitClock);
 		return nClock;
 	}
 	// execute sub CPU 1 OP code
