@@ -77,6 +77,8 @@ protected:
 	static CPC88Calendar* m_pCalendar;
 	// OPNA
 	static CPC88Opna* m_pOpna;
+	static int m_nSoundClocksInBatch;
+	static void AdvanceSoundClockTo(int nClock);
 	// PPI
 	static CPC88Ppi* m_pPpi;
 	// PCG
@@ -586,6 +588,8 @@ public:
 	static int GetBaseClock() {
 		return m_nBaseClock;
 	}
+	// Execute instructions and keep the sound devices synchronized with CPU I/O.
+	static int ExecuteWithSoundClock(int nOpCodeCount);
 	// set base clock
 	static void SetBaseClock(int nBaseClock) {
 		m_nBaseClock = nBaseClock;

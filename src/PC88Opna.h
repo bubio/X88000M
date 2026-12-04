@@ -56,7 +56,8 @@ public:
 		FM_OPERATOR_COUNT = FM_CHANNEL_COUNT * FM_OP_PER_CHANNEL,
 		// Phase accumulator: 20 fractional bits over a full sin period.
 		// Top bits index the sin table after taking the upper portion.
-		FM_PHASE_BITS     = 20,
+		FM_PHASE_BITS     = 24,
+		FM_SYNTH_RATE     = 44100,
 		// Sin / Exp table sizes (1/4 sin period, 256-step log domain).
 		FM_SIN_TABLE_SIZE = 256,
 		FM_EXP_TABLE_SIZE = 256,
@@ -119,10 +120,10 @@ protected:
 	static bool m_bTimerASetFlag;
 	// timer A value
 	static int m_nTimerAValue;
-	// timer A counter
-	static int m_nTimerACounter;
+	// Timer countdowns are stored in half CPU clocks.
+	static int64_t m_nTimerACounterX2;
 	// timer A counter max value
-	static int m_nTimerACounterMax;
+	static int m_nTimerACounterMaxX2;
 	// timer B active
 	static bool m_bTimerBAcvive;
 	// timer B set flag
@@ -130,32 +131,35 @@ protected:
 	// timer B value
 	static int m_nTimerBValue;
 	// timer B counter
-	static int m_nTimerBCounter;
+	static int64_t m_nTimerBCounterX2;
 	// timer B counter max value
-	static int m_nTimerBCounterMax;
+	static int m_nTimerBCounterMaxX2;
 	// OPNA interrupt requested
 	static bool m_bOpnaInterruptRequest;
 
 	struct STimerState {
 		uint8_t btStatus;
+		int nBusyClocks;
+		int nCsmKeyOffClocksX2;
+		bool bCsmAttackPending;
 		bool bTimerAActive;
 		bool bTimerASetFlag;
 		int nTimerAValue;
-		int nTimerACounter;
-		int nTimerACounterMax;
+		int64_t nTimerACounterX2;
+		int nTimerACounterMaxX2;
 		bool bTimerBActive;
 		bool bTimerBSetFlag;
 		int nTimerBValue;
-		int nTimerBCounter;
-		int nTimerBCounterMax;
+		int64_t nTimerBCounterX2;
+		int nTimerBCounterMaxX2;
 		int nPreScalerFM;
 		int nPreScalerPSG;
 		int nCh3Mode;
 		bool bFmCh3SpecialMode;
-		bool bCsmKeyState;
 	};
 	static STimerState m_timerInternalOpn;
 	static STimerState m_timerExpansionOpna;
+	static uint8_t m_btOpnaModeIrq;
 
 	// interrupt vector change callback function
 	static IntVectChangeCallback m_pIntVectChangeCallback;
@@ -173,19 +177,14 @@ protected:
 
 	// Output sample rate in Hz (set by the frontend before Reset()).
 	static int m_nSampleRate;
-	// Pre-computed cycles-per-output-sample, in 8.8 fixed point. The
-	// emulator thread accumulates Z80 cycles passed to PassClock() and
-	// emits one sample whenever the accumulator crosses one full sample
-	// worth of cycles.
-	static int m_nCyclesPerSampleX256;
-	// Fractional cycle accumulator (8.8 fixed point).
-	static int m_nSampleAccumX256;
+	// CPU clock since reset and fractional sample phases with CPU Hz as denominator.
+	static long long m_nCpuClock;
+	static int64_t m_nSampleClockPhase;
+	static int64_t m_nFmClockPhase;
 
 	// Sample output callback (set by the frontend; may be NULL).
 	static SampleOutputCallback m_pSampleOutputCallback;
-	// Total generated output frames since Reset(). Used by the optional
-	// OPN/OPNA register logger so replay tools can align writes to audio
-	// sample positions without depending on CPU timing details.
+	// Total generated output frames since Reset(), for the register log.
 	static long long m_nRenderedFrames;
 
 	// Per-section mute (Debug menu — Generate() still updates state).
@@ -320,10 +319,10 @@ protected:
 			// Per-channel FM clock scale. OPN and OPNA can have independent
 			// prescaler state when both devices are installed.
 			int      nFmPhaseScaleX16;
-			// CH3/CH6 special mode is a chip-local mode; keep it on the
+			// CH3 special mode is a chip-local mode; keep it on the
 			// affected channel instead of using one global flag.
 			int      nSpecialMode;
-		// CH3 special mode storage (only used by ch[2]).
+		// CH3 special mode storage for each chip.
 		// op0/op1/op2 use these per-operator F-Number/Block values when
 		// special mode is active. op3 always uses wFnum/btBlock above.
 		uint16_t awFnumPerOp[3];
@@ -336,7 +335,6 @@ protected:
 	// because they only differ in trigger semantics on real hardware).
 	static bool m_bFmCh3SpecialMode;
 	// CSM (CH3 mode D7) auto-key state.
-	static bool m_bCsmKeyState;
 
 	// F-Number high latch. The YM2203 implements F-Num/Block as two
 	// register groups: $A4-$A6 (BLOCK + FNUM[10:8]) and $A0-$A2
@@ -346,7 +344,7 @@ protected:
 	// to commit. We mirror this so that interleaved writes don't
 	// produce a momentarily wrong phase increment.
 	static uint8_t m_abtFmFnumLatch[FM_CHANNEL_COUNT];   // BLOCK<<3 | FNUM[10:8]
-	static uint8_t m_abtFmCh3FnumLatch[FM_CHANNEL_COUNT][3]; // CH3/CH6 special, OP1..OP3
+	static uint8_t m_abtFmCh3FnumLatch[FM_CHANNEL_COUNT][3]; // CH3 special, OP1..OP3
 
 	// FM section internal clock conversion. The FM section advances at
 	// master_clock / (prescaler_fm * 6) Hz; we accumulate Z80-cycle
@@ -354,30 +352,24 @@ protected:
 	// (Per-sample we step the FM operator phase by nPhaseInc directly,
 	// so the cycle accumulator is currently informational only.)
 	static int m_nFmTicksPerSampleX16;
+	static int64_t m_nFmResamplePhase;
+	static int m_anFmResamplePrevious[2];
+	static int m_anFmResampleCurrent[2];
 
-	// 16.16 fixed-point scale factor used by RecomputeFmOperatorPhaseInc
-	// to convert (FNUM << BLOCK) × MUL into a per-output-sample phase
-	// increment. Derived from:
-	//
-	//   phase_inc = FNUM × 2^BLOCK × master_clock /
-	//               (prescaler_fm × 24 × sample_rate)
-	//
-	// which is the YM2203 spec frequency formula
-	//   f_out = FNUM × master / (144 × 2^(20-BLOCK))
-	// rearranged into "phase advance per output sample" units, where
-	// the 20-bit phase accumulator covers one full sin period.
+	// 16.16 scale for converting FNUM << BLOCK to phase units per
+	// FM synthesis sample. One period spans 1 << FM_PHASE_BITS units.
 	static int m_nFmPhaseScaleX16;
 
 	// Pre-computed FM tables (BuildFmTables() generates them at startup).
 	// All entries derived from formulas — no copied constant tables.
 	static int m_anFmSinTable[FM_SIN_TABLE_SIZE];      // 1/4 period, log domain
 	static int m_anFmExpTable[FM_EXP_TABLE_SIZE];      // log → linear conversion
-	static int m_anFmEnvRateTable[FM_ENV_RATE_TABLE_SIZE]; // rate → counter inc per sample
+	static int m_anFmEnvRateTable[FM_ENV_RATE_TABLE_SIZE]; // rate → counter increment
 	static int m_anFmLfoSinTable[FM_LFO_TABLE_SIZE];   // -1024..+1024 sine LFO
 	// Detune phase increment lookup, populated by UpdateFmTickRate
 	// from a milli-Hz constant table (Table 2-6 of the YM2608
 	// application manual). Indexed by [BLOCK][NOTE][FD] and stored as
-	// a per-output-sample phase increment offset (positive; sign is
+	// a per-synthesis-sample phase increment offset (positive; sign is
 	// applied at runtime from the DT field's bit 2).
 	static int m_anFmDetunePhaseInc[FM_DT_BLOCKS][FM_DT_NOTES][FM_DT_FDS];
 	static uint8_t m_btOpnaLfoControl;
@@ -403,33 +395,42 @@ protected:
 
 	struct SAdpcmState {
 		std::vector<uint8_t> vMemory;
-		std::vector<uint8_t> vCpuFifo;
 		uint8_t btControl1;
 		uint8_t btControl2;
 		uint8_t btFlagControl;
 		uint8_t btStatus;
 		uint8_t btIrqStatus;
+		uint8_t btTransferFlag;
+		int nTransferClocks;
+		bool bMemoryReady;
 		uint32_t nStartAddr;
 		uint32_t nStopAddr;
 		uint32_t nLimitAddr;
 		uint32_t nCurrentAddr;
-		uint32_t nStepX16;
+		uint32_t nDeltaN;
 		uint32_t nAccumX16;
+		int nPlaybackClockPhase;
+		int nRenderClockPhase;
 		int nPredictor;
 		int nDelta;
 		int nPreviousSample;
 		int nCurrentSample;
+		int nPreviousTickSample;
+		int nCurrentTickSample;
 		int nLastOutputSample;
 		int nFadeSample;
 		int nFadeCounter;
 		int nFadeTotal;
 		uint8_t btDecodeByte;
+		uint8_t btCpuByte;
+		int nDummyReads;
 		bool bPlaying;
 		bool bExternal;
 		bool bMemoryWrite;
 		bool bMemoryRead;
 		bool bHighNibble;
 		bool bCpuStream;
+		bool bCpuBytePending;
 		bool bEndAfterByte;
 		bool bTransferEnded;
 		bool bTransferStarted;
@@ -445,6 +446,10 @@ public:
 	}
 	// set base clock
 	static void SetBaseClock(int nBaseClock) {
+		if (m_nBaseClock > 0 && nBaseClock > 0) {
+			m_adpcm.nPlaybackClockPhase =
+				m_adpcm.nPlaybackClockPhase * nBaseClock / m_nBaseClock;
+		}
 		m_nBaseClock = nBaseClock;
 	}
 	// is OPNA interrupt requested
@@ -539,21 +544,18 @@ public:
 protected:
 	// update interrupt request
 	static void UpdateInterruptRequest(bool bOpnaInterruptRequest) {
-		if (bOpnaInterruptRequest &&
-			(m_nSoundBoardMode == SOUNDBOARD_OPN_OPNA) &&
-			m_bSoundBoard2InterruptMask)
-		{
-			bOpnaInterruptRequest = false;
-		}
 		if (bOpnaInterruptRequest != m_bOpnaInterruptRequest) {
 			m_bOpnaInterruptRequest = bOpnaInterruptRequest;
-			m_pIntVectChangeCallback();
+			if (m_pIntVectChangeCallback != NULL) {
+				m_pIntVectChangeCallback();
+			}
 		}
 	}
 
 public:
-	// pass clock
-	static void PassClock(int nClock) {
+	// Advance devices without emitting PCM (also used by log replay).
+	static void AdvanceClock(int nClock) {
+		m_nCpuClock += nClock;
 		if (m_nSoundBoardMode == SOUNDBOARD_OPN ||
 			m_nSoundBoardMode == SOUNDBOARD_OPN_OPNA)
 		{
@@ -563,34 +565,31 @@ public:
 			m_nSoundBoardMode == SOUNDBOARD_OPN_OPNA)
 		{
 				AdvanceTimerState(m_timerExpansionOpna, nClock, true);
+				AdvanceAdpcmTransfer(nClock);
+				AdvanceAdpcmPlayback(nClock);
 		}
 		if (m_nSoundBoardMode == SOUNDBOARD_OPNA) {
 			LoadTimerState(m_timerExpansionOpna);
 		} else {
 			LoadTimerState(m_timerInternalOpn);
 		}
-		// Phase C-準備: sample-rate conversion accumulator. Each Z80
-		// cycle nudges the fractional sample position; once we have
-		// accumulated at least one sample worth of cycles, we emit
-		// samples in a small batch via Generate().
-		AdvanceSampleAccumulator(nClock);
 	}
+	// pass clock
+	static void PassClock(int nClock);
 
-	// Generate nFrames stereo int16 samples and push them to the
-	// frontend through the sample output callback. In Phase C-準備
-	// this just emits silence; Phase C-SSG / Phase C-FM will fill in
-	// the actual synthesis.
+	// Generate nFrames stereo int16 samples and push them to the frontend.
 	static void Generate(int nFrames);
+	// Log replay advances the device clock before each FM synthesis tick.
+	static void AdvanceFmSynthesis();
+	static void GenerateWithClockedFm(int nFrames);
 
 protected:
-	// Internal: advance the sample accumulator by nClock Z80 cycles
-	// and emit complete samples as they accumulate.
-	static void AdvanceSampleAccumulator(int nClock);
+	static void GenerateSamples(int nFrames, bool bFmAlreadyClocked, bool bClockAdpcm = false);
 	// Internal: build SSG amplitude tables from log-domain formulas.
 	static void BuildSsgTables();
 	// Internal: recompute the SSG ticks-per-sample ratio whenever
 	// base clock, prescaler, or sample rate changes.
-	static void UpdateSsgTickRate();
+	static void UpdateSsgTickRate(bool bExpansion = false);
 	// Internal: advance one SSG tick (tone, noise, envelope state).
 	static void AdvanceSsgOneTick();
 	// Internal: produce one stereo sample for the SSG section, mixing
@@ -602,9 +601,9 @@ protected:
 	static void OnSsgRegisterWrite(int nAddress, uint8_t btData);
 
 	// ----- Phase C-FM internal helpers -----
-	// Build sin/exp/envelope-rate/detune tables from formulas. Called
-	// once from Initialize().
+	// Build the fixed FM lookup tables from formulas.
 	static void BuildFmTables();
+	static void BuildFmEnvelopeTables();
 	// Reset all FM operator and channel state. Called from Reset()
 	// after the SSG state has been cleared.
 	static void ResetFmState();
@@ -632,6 +631,8 @@ protected:
 	// CSM trigger: forced key-on edge on all 4 operators of CH3,
 	// invoked from Timer A overflow when CH3 mode D7 is set (CSM).
 	static void OnCsmKeyTrigger(int nChannelBase);
+	static void OnCsmKeyRelease(int nChannelBase);
+	static void ReleaseFmOperator(SFmOperator& op);
 	// Map an address in $30–$9E to (channel, op_index_0_based) using
 	// the YM-family 1-3-2-4 slot order. Returns false if the address
 	// targets the unused slot column (channel 3 / op4 of an absent
@@ -645,10 +646,9 @@ protected:
 	static int RenderFmOperator(SFmOperator& op, int nModulation,
 		int nPmValue, int nAmAtten);
 	// Advance one operator's envelope state machine by one sample.
-	// nKsr is the precomputed key-scaling rate offset (0..3) for this
+	// nKsr is the precomputed key-scaling rate offset (0..31) for this
 	// operator's current channel pitch.
-	static void AdvanceFmEnvelope(SFmOperator& op, int nKsr,
-		int nAlgo, int nFb);
+	static void AdvanceFmEnvelope(SFmOperator& op, int nKsr, int nAlgo, int nFb);
 	// SSG-EG endpoint handler. Called by AdvanceFmEnvelope when an
 	// operator's env_level reaches 1023 (silent end) while running
 	// the SUSTAIN phase. If SSG-EG is enabled on this operator, the
@@ -663,7 +663,8 @@ protected:
 	static int RenderFmChannel(int nChannel);
 	// Render one mono FM sample by mixing all 3 channels.
 	static int RenderFmSample();
-	static void RenderFmStereoSample(int& nLeft, int& nRight);
+	static void RenderFmStereoSample(int& nLeft, int& nRight, bool bFmAlreadyClocked);
+	static void SynthesizeFmStereoSample(int& nLeft, int& nRight);
 	static void UpdateOpnaLfoPhaseInc();
 	static void AdvanceOpnaLfo();
 	static int GetOpnaLfoValue();
@@ -676,27 +677,33 @@ protected:
 	static void RenderRhythmStereoSample(int& nLeft, int& nRight);
 	static void ResetAdpcmState();
 	static uint8_t ReadAdpcmStatus();
-	static uint8_t ReadAdpcmData();
+	static uint8_t ReadAdpcmData(int nAddress);
 	static void WriteAdpcmRegister(int nAddress, uint8_t btData);
 	static void RenderAdpcmStereoSample(int& nLeft, int& nRight);
 	static void UpdateAdpcmAddresses();
-	static void UpdateAdpcmStep();
+	static void AdvanceAdpcmPlayback(int nClock);
 	static void StartAdpcmPlayback(bool bExternal);
 	static void StopAdpcmPlayback(bool bSetEos);
 	static void ResetAdpcmDecoder();
 	static void AdvanceAdpcmAddress();
+	static uint32_t NextAdpcmAddress(uint32_t nAddress);
+	static void ScheduleAdpcmTransfer(uint8_t btFlag);
+	static void AdvanceAdpcmTransfer(int nClock);
 	static bool FetchNextAdpcmByte(uint8_t& btData);
-	static bool DecodeNextAdpcmSample(int& nSample);
-	static bool PrimeAdpcmInterpolator();
+	static bool DecodeNextAdpcmSample();
 	static void DecodeAdpcmNibble(uint8_t btNibble);
-	static void SetAdpcmStatusFlag(uint8_t btFlag, bool bRaiseIrq = true);
+	static void SetAdpcmStatusFlags(uint8_t btFlags);
 	static void ClearAdpcmStatusFlag(uint8_t btFlag);
 	static void RefreshInterruptRequest();
 	static void LoadTimerState(const STimerState& state);
 	static void SaveTimerState(STimerState& state);
-	static void ResetTimerState(STimerState& state);
+	static void ResetTimerState(STimerState& state, bool bExpansion);
+	static int TimerATickCpuClocksX2(bool bExpansion);
+	static int TimerBTickCpuClocksX2(bool bExpansion);
 	static void AdvanceTimerState(STimerState& state, int nClock, bool bExpansion);
 	static void WriteTimerDeviceRegister(bool bExpansion, int nAddress, uint8_t btData);
+	static void MarkFmBusy(bool bExpansion, int nAddress, bool bAddressWrite);
+	static uint8_t ReadTimerStatus(const STimerState& state);
 	static void LoadSsgState(const SSsgState& state);
 	static void SaveSsgState(SSsgState& state);
 	static void ResetSsgState(SSsgState& state);
@@ -712,18 +719,16 @@ public:
 	// timer B overflow
 	static void TimerBOverFlow(bool bExpansion);
 	// set timer A counter max value
-	static void SetTimerACounterMax();
+	static void SetTimerACounterMax(bool bExpansion);
 	// set timer B counter max value
-	static void SetTimerBCounterMax();
+	static void SetTimerBCounterMax(bool bExpansion);
 	// set pre-scaler
-	static void SetPreScaler(int nPreScalerFM, int nPreScalerPSG);
+	static void SetPreScaler(int nPreScalerFM, int nPreScalerPSG, bool bExpansion);
 	// read status
 	static uint8_t ReadStatus() {
 		if (m_nSoundBoardMode == SOUNDBOARD_NONE) return 0xFF;
-		if (m_nSoundBoardMode == SOUNDBOARD_OPNA) {
-			return m_timerExpansionOpna.btStatus;
-		}
-		return m_timerInternalOpn.btStatus;
+		return ReadTimerStatus(m_nSoundBoardMode == SOUNDBOARD_OPNA?
+			m_timerExpansionOpna: m_timerInternalOpn);
 	}
 	// read data
 	static uint8_t ReadData();
