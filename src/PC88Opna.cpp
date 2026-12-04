@@ -10,6 +10,7 @@
 
 #include "PC88Opna.h"
 
+#include <cmath>
 #include <math.h>
 
 ////////////////////////////////////////////////////////////
@@ -392,7 +393,7 @@ void CPC88Opna::ResetTimerState(STimerState& state, bool bExpansion) {
 void CPC88Opna::AdvanceTimerState(STimerState& state, int nClock,
 	bool bExpansion)
 {
-	state.nBusyClocks = std::max(0, state.nBusyClocks - nClock);
+	state.nBusyClocks = (std::max)(0, state.nBusyClocks - nClock);
 	const int64_t nClockX2 = nClock * 2LL;
 	const int nChannelBase = bExpansion? EXPANSION_FM_CHANNEL_BASE:
 		INTERNAL_FM_CHANNEL_BASE;
@@ -679,7 +680,7 @@ void CPC88Opna::MarkFmBusy(bool bExpansion, int nAddress, bool bAddressWrite) {
 	const int nChipClocks = bAddressWrite? 17: (nAddress < 0xA0? 83: 47);
 	const int nChipMhz = OpnMasterClockMhz(bExpansion);
 	const int nClocks = (nChipClocks * m_nBaseClock + nChipMhz - 1) / nChipMhz;
-	state.nBusyClocks = std::max(state.nBusyClocks, nClocks);
+	state.nBusyClocks = (std::max)(state.nBusyClocks, nClocks);
 }
 
 uint8_t CPC88Opna::ReadTimerStatus(const STimerState& state) {
@@ -2496,7 +2497,7 @@ void CPC88Opna::ScheduleAdpcmTransfer(uint8_t btFlag) {
 
 void CPC88Opna::AdvanceAdpcmTransfer(int nClock) {
 	if (m_adpcm.nTransferClocks == 0) return;
-	m_adpcm.nTransferClocks = std::max(0, m_adpcm.nTransferClocks - nClock);
+	m_adpcm.nTransferClocks = (std::max)(0, m_adpcm.nTransferClocks - nClock);
 	if (m_adpcm.nTransferClocks == 0) {
 		const uint8_t btFlag = m_adpcm.btTransferFlag;
 		m_adpcm.btTransferFlag = 0;
