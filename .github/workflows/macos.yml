@@ -4,9 +4,19 @@ on:
   push:
     branches:
       - main
+    paths: &build-paths
+      - "src/**"
+      - "cmake/**"
+      - "fonts/**"
+      - "resources/**"
+      - "CMakeLists.txt"
+      - "LICENSE"
+      - "docs/AppIcon.png"
+      - ".github/workflows/macos.yml"
   pull_request:
     branches:
       - main
+    paths: *build-paths
   release:
     types:
       - published
