@@ -136,6 +136,8 @@ protected:
 	static int m_nTimerBCounterMaxX2;
 	// OPNA interrupt requested
 	static bool m_bOpnaInterruptRequest;
+	// level of the OPNA IRQ line, whose rising edge requests an interrupt
+	static bool m_bOpnaInterruptLine;
 
 	struct STimerState {
 		uint8_t btStatus;
@@ -440,6 +442,7 @@ public:
 	static void SetOpnaInterruptRequest(bool bOpnaInterruptRequest) {
 		if (!bOpnaInterruptRequest) {
 			m_adpcm.btIrqStatus = 0;
+			m_bOpnaInterruptLine = IsOpnaInterruptLineActive();
 		}
 		m_bOpnaInterruptRequest = bOpnaInterruptRequest;
 	}
@@ -657,6 +660,7 @@ protected:
 	static void SetAdpcmStatusFlags(uint8_t btFlags);
 	static void ClearAdpcmStatusFlag(uint8_t btFlag);
 	static void RefreshInterruptRequest();
+	static bool IsOpnaInterruptLineActive();
 	static void LoadTimerState(const STimerState& state);
 	static void SaveTimerState(STimerState& state);
 	static void ResetTimerState(STimerState& state, bool bExpansion);

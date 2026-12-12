@@ -92,6 +92,7 @@ int CPC88Opna::m_nTimerBCounterMaxX2;
 // OPNA interrupt requested
 
 bool CPC88Opna::m_bOpnaInterruptRequest;
+bool CPC88Opna::m_bOpnaInterruptLine;
 CPC88Opna::STimerState CPC88Opna::m_timerInternalOpn;
 CPC88Opna::STimerState CPC88Opna::m_timerExpansionOpna;
 
@@ -302,6 +303,7 @@ void CPC88Opna::Reset() {
 	ResetTimerState(m_timerExpansionOpna, true);
 	LoadTimerState(m_timerInternalOpn);
 	m_bOpnaInterruptRequest = false;
+	m_bOpnaInterruptLine = false;
 	// Phase C synthesis state.
 	for (int n = 0; n < REGISTER_COUNT; n++) {
 		m_abtRegisters[n] = 0;
@@ -2303,7 +2305,7 @@ void CPC88Opna::ClearAdpcmStatusFlag(uint8_t btFlag) {
 	RefreshInterruptRequest();
 }
 
-void CPC88Opna::RefreshInterruptRequest() {
+bool CPC88Opna::IsOpnaInterruptLineActive() {
 	const bool bInternalRequest =
 		(m_nSoundBoardMode == SOUNDBOARD_OPN ||
 		 m_nSoundBoardMode == SOUNDBOARD_OPN_OPNA) &&
@@ -2314,7 +2316,21 @@ void CPC88Opna::RefreshInterruptRequest() {
 		m_adpcm.btIrqStatus;
 	const bool bExpansionRequest = bExpansionEnabled &&
 		(nExpansionFlags & m_btOpnaModeIrq & 0x1F) != 0;
-	UpdateInterruptRequest(bInternalRequest || bExpansionRequest);
+	return bInternalRequest || bExpansionRequest;
+}
+
+void CPC88Opna::RefreshInterruptRequest() {
+	// The interrupt controller latches the rising edge of the IRQ line.
+	// A flag left set after the interrupt was accepted keeps the line high
+	// without requesting again: 怨霊戦記 stops its timers with $27=$00 inside
+	// the handler and enables interrupts with Timer A's flag still set.
+	const bool bLine = IsOpnaInterruptLineActive();
+	if (!bLine) {
+		UpdateInterruptRequest(false);
+	} else if (!m_bOpnaInterruptLine) {
+		UpdateInterruptRequest(true);
+	}
+	m_bOpnaInterruptLine = bLine;
 }
 
 void CPC88Opna::StartAdpcmPlayback(bool bExternal) {
@@ -2485,11 +2501,16 @@ uint32_t CPC88Opna::NextAdpcmAddress(uint32_t nAddress) {
 }
 
 void CPC88Opna::ScheduleAdpcmTransfer(uint8_t btFlag) {
-	// Use one OPNA service interval for external memory completion.
-	// The application manual specifies the flag sequence, but not the
-	// latency of BRDY relative to a CPU bus access.
+	// Use one OPNA service interval per external memory access. The
+	// application manual specifies the flag sequence, but not the latency
+	// of BRDY relative to a CPU bus access. A DRAM x1 moves a byte one bit
+	// at a time (manual, $01 and the address table), so it takes eight
+	// accesses. 怨霊戦記 resets the flags right after writing a byte and then
+	// waits for BRDY, so the transfer must still be in progress by then.
+	const int nAccesses = ((m_adpcm.btControl2 & 0x03) == 0x00)? 8: 1;
 	m_adpcm.nTransferClocks = btFlag != 0?
-		ADPCM_TICK_MASTER_CLOCKS * m_nBaseClock / OpnMasterClockMhz(true): 0;
+		ADPCM_TICK_MASTER_CLOCKS * nAccesses * m_nBaseClock /
+			OpnMasterClockMhz(true): 0;
 	m_adpcm.btTransferFlag = btFlag;
 	m_adpcm.bMemoryReady = false;
 	ClearAdpcmStatusFlag(ADPCM_STATUS_BRDY);
