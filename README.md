@@ -8,6 +8,8 @@
 
 X88000M は、Manuke 氏による PC-8801 エミュレータ `X88000` をベースにした macOS / Linux / Windows 向け移植版です。
 
+![Maintenance Mode](https://img.shields.io/badge/status-maintenance%20mode-yellow)
+
 > **メンテナンスモード:** 現在は積極的な開発を行っていません。新機能の追加は予定していませんが、バグ修正や互換性対応は行う場合があります。IssueやPRへの対応はゆっくりになるかもしれません。
 
 X88000M　は、Manuke　氏に許可をいただき開発しています。開発許可を快諾していただき感謝いたします。
