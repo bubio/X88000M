@@ -8,6 +8,8 @@
 
 X88000M は、Manuke 氏による PC-8801 エミュレータ `X88000` をベースにした macOS / Linux / Windows 向け移植版です。
 
+> **メンテナンスモード:** 現在は積極的な開発を行っていません。新機能の追加は予定していませんが、バグ修正や互換性対応は行う場合があります。IssueやPRへの対応はゆっくりになるかもしれません。
+
 X88000M　は、Manuke　氏に許可をいただき開発しています。開発許可を快諾していただき感謝いたします。
 
 <p align="center">
@@ -281,3 +283,4 @@ Noto Sans JP のライセンス文書は、フォント同梱先と同じディ�
 - macOS: `X88000M.app/Contents/Resources/fonts/LICENSE-NotoSansJP.txt`
 - Windows: `fonts/LICENSE-NotoSansJP.txt`（配布 zip 内）
 - Linux: `${CMAKE_INSTALL_DATADIR}/X88000M/fonts/LICENSE-NotoSansJP.txt`
+
