@@ -171,7 +171,7 @@ sudo dnf install ./X88000M-<version>-linux-x86_64.rpm
 ## 基本操作
 
 - `Media -> Open Media...` でディスクやテープを開けます。
-- `D88` / `T88` / `CMT` をウィンドウへドラッグ&ドロップしても読み込めます。
+- `D88` をウィンドウへドラッグ&ドロップすると、Drive 1 から順にマウントしてリセットします。`T88` / `CMT` はリセットせずに読み込みます。
 - `System -> Environment Settings...` から BASIC モード、CPU クロック、ドライブ数、各種オプションを変更できます。
 - `Debug -> Debug Window...` で別ウィンドウのデバッガを開けます。
 
@@ -183,7 +183,7 @@ sudo dnf install ./X88000M-<version>-linux-x86_64.rpm
 - `Ctrl+1` / `Ctrl+2`: Drive 1 / 2 をイジェクト
 - `Ctrl+Enter`: フルスクリーン切り替え
 
-ドラッグ&ドロップ時は `Shift+drop` で Drive 2、macOS では `Cmd+Ctrl+drop` で Drive 1 に優先投入できます。
+`Shift+drop` では、リセットせずに Drive 2 へマウントします（ディスク入れ替え用）。
 
 ## ソースからビルドする
 
