@@ -3269,6 +3269,15 @@ bool InitializeCore()
 		RegisterRomSearchDir(
 			std::string(pszHome) + "/Library/Application Support/X88000M");
 	}
+#else
+	// XDG Base Directory: relative XDG_DATA_HOME values must be ignored.
+	const char* pszDataHome = getenv("XDG_DATA_HOME");
+	const char* pszHome = getenv("HOME");
+	if ((pszDataHome != NULL) && (*pszDataHome == '/')) {
+		RegisterRomSearchDir(std::string(pszDataHome) + "/X88000M");
+	} else if ((pszHome != NULL) && (*pszHome != '\0')) {
+		RegisterRomSearchDir(std::string(pszHome) + "/.local/share/X88000M");
+	}
 #endif
 
 	CPC88::SetOutputDebugLogCallback(OutputCoreDebugLog);
