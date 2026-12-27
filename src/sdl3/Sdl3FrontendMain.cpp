@@ -2887,6 +2887,52 @@ std::string GetDriveDiskImageLabel(int nDrive)
 	return strLabel;
 }
 
+// Add a D88 file to the collection without mounting it.
+bool RegisterDiskFile(const std::string& fstrFileName, int& nStartImageIndex, int& nImageCount)
+{
+	nStartImageIndex = CPC88::GetDiskImageCollection().GetDiskImageCount();
+	nImageCount = 0;
+	if (!CPC88::GetDiskImageCollection().AddDiskImageFile(fstrFileName, false)) {
+		SetMediaStatus("Failed to insert disk image: " + fstrFileName);
+		return false;
+	}
+	nImageCount = CPC88::GetDiskImageCollection().GetDiskImageCount()-nStartImageIndex;
+	if (nImageCount <= 0) {
+		SetMediaStatus("Failed to parse disk image(s): " + fstrFileName);
+		return false;
+	}
+	RecordDiskFile(fstrFileName, nStartImageIndex, nImageCount);
+	return true;
+}
+
+// Mount the images of a registered D88 file to consecutive drives from nDrive.
+// Returns the number of mounted images.
+int MountDiskFileImages(
+	const std::string& fstrFileName, int nStartImageIndex, int nImageCount, int nDrive)
+{
+	int nMounted = 0;
+	for (int i = 0; i < nImageCount; i++) {
+		int nTargetDrive = nDrive + i;
+		if (nTargetDrive >= CPC88::Fdc().GetDriveCount()) {
+			break;
+		}
+		if (MountDiskImageByIndex(nTargetDrive, nStartImageIndex + i)) {
+			g_astrDriveMediaPath[nTargetDrive] = fstrFileName;
+			nMounted++;
+		}
+	}
+	if (nMounted == 0) {
+		SetMediaStatus("Failed to mount parsed disk image: " + fstrFileName);
+	} else if (nMounted > 1) {
+		SetMediaStatus(
+			"Inserted " + std::to_string(nMounted) + " images from D88 starting from drive " +
+			std::to_string(nDrive+1) + ".");
+	} else {
+		SetMediaStatus("Inserted disk image into drive " + std::to_string(nDrive+1) + ": " + fstrFileName);
+	}
+	return nMounted;
+}
+
 bool AddMediaImage(
 	const std::string& fstrFileName,
 	int nDrive,
@@ -2915,41 +2961,57 @@ bool AddMediaImage(
 		SetMediaStatus("No drive specified for disk image: " + fstrFileName);
 		return false;
 	}
-	int nBefore = CPC88::GetDiskImageCollection().GetDiskImageCount();
-	if (!CPC88::GetDiskImageCollection().AddDiskImageFile(fstrFileName, false)) {
-		SetMediaStatus("Failed to insert disk image: " + fstrFileName);
+	int nStartImageIndex, nImageCount;
+	if (!RegisterDiskFile(fstrFileName, nStartImageIndex, nImageCount)) {
 		return false;
 	}
-	int nAfter = CPC88::GetDiskImageCollection().GetDiskImageCount();
-	int nAdded = nAfter-nBefore;
-	if (nAdded <= 0) {
-		SetMediaStatus("Failed to parse disk image(s): " + fstrFileName);
-		return false;
-	}
-	RecordDiskFile(fstrFileName, nBefore, nAdded);
-	int nMounted = 0;
-	for (int i = 0; i < nAdded; i++) {
-		int nTargetDrive = nDrive + i;
-		if (nTargetDrive >= CPC88::Fdc().GetDriveCount()) {
-			break;
+	return MountDiskFileImages(fstrFileName, nStartImageIndex, nImageCount, nDrive) > 0;
+}
+
+// Handle one drag & drop operation. Disk images are mounted to consecutive
+// drives from nFirstDrive; files that don't fit are only added to the disk list.
+// Mounting to drive 1 also resets the machine so that it boots from the disk.
+// Other drives and tapes don't reset, so media can be swapped mid-program.
+void HandleDroppedMedia(const std::vector<std::string>& vFiles, int nFirstDrive)
+{
+	int nDrive = nFirstDrive;
+	for (size_t n = 0; n < vFiles.size(); n++) {
+		const std::string& strPath = vFiles[n];
+		std::string strExt = GetLowerFileExt(strPath);
+		if ((strExt == ".t88") || (strExt == ".cmt")) {
+			AddMediaImage(strPath, -1, false);
+			continue;
 		}
-		if (MountDiskImageByIndex(nTargetDrive, nBefore + i)) {
-			g_astrDriveMediaPath[nTargetDrive] = fstrFileName;
-			nMounted++;
+		// Reuse an already registered file: opening it twice would duplicate
+		// the list entry, and fails on Windows (exclusive open).
+		int nStartImageIndex = -1, nImageCount = 0;
+		for (size_t nRec = 0; nRec < g_vDiskFileRecords.size(); nRec++) {
+			if (g_vDiskFileRecords[nRec].strPath == strPath) {
+				nStartImageIndex = g_vDiskFileRecords[nRec].nStartImageIndex;
+				nImageCount = g_vDiskFileRecords[nRec].nImageCount;
+				break;
+			}
 		}
+		if ((nStartImageIndex < 0) &&
+			!RegisterDiskFile(strPath, nStartImageIndex, nImageCount))
+		{
+			continue;
+		}
+		if (nDrive >= CPC88::Fdc().GetDriveCount()) {
+			continue;
+		}
+		// Don't leave the same image mounted in two drives.
+		for (int nImage = 0; nImage < nImageCount; nImage++) {
+			int nHoldingDrive = FindDriveHoldingDiskIndex(nStartImageIndex + nImage);
+			if (nHoldingDrive >= 0) {
+				EjectDiskImageFromDrive(nHoldingDrive);
+			}
+		}
+		nDrive += MountDiskFileImages(strPath, nStartImageIndex, nImageCount, nDrive);
 	}
-	if (nMounted == 0) {
-		SetMediaStatus("Failed to mount parsed disk image: " + fstrFileName);
-		return false;
+	if ((nFirstDrive == 0) && (nDrive > 0)) {
+		CPC88::Reset();
 	}
-	if (nMounted > 1) {
-		SetMediaStatus(
-			"Inserted " + std::to_string(nMounted) + " images from D88 starting from drive " +
-			std::to_string(nDrive+1) + ".");
-	} else {
-		SetMediaStatus("Inserted disk image into drive " + std::to_string(nDrive+1) + ": " + fstrFileName);
-	}
-	return true;
 }
 
 void ParseInitialMediaArgs(int argc, char** argv)
@@ -3713,6 +3775,9 @@ int main(int argc, char** argv) {
 	int      nEmuFrameCount = 0;
 	uint64_t nEmuFpsWindowStart = SDL_GetTicks();
 	float    fEmuFps = 0.0f;
+#ifdef X88000_SDL3_HAS_CORE
+	std::vector<std::string> vDroppedFiles;
+#endif
 	while (bRunning) {
 		SDL_Event evt;
 		while (SDL_PollEvent(&evt)) {
@@ -3760,31 +3825,17 @@ int main(int argc, char** argv) {
 				}
 #ifdef X88000_SDL3_HAS_CORE
 				if (evt.type == SDL_EVENT_DROP_FILE) {
-					// In SDL3, evt.drop.data is owned by SDL and must NOT
-					// be freed by the application. It stays valid until the
-					// next SDL_PumpEvents/SDL_PollEvent call.
+					// evt.drop.data is owned by SDL, so copy it. Files dropped
+					// together are handled at once on SDL_EVENT_DROP_COMPLETE.
 					if ((evt.drop.data != NULL) && bCoreReady) {
-						// Holding Shift while dropping forces the file into
-						// drive 2; Cmd/Ctrl forces drive 1. Otherwise the
-						// drive is auto-selected (and tape files always go
-						// to the tape regardless of modifier).
-						SDL_Keymod nMods = SDL_GetModState();
-						int nTargetDrive = -1;
-						bool bAutoAssign = true;
-						std::string strExt = GetLowerFileExt(evt.drop.data);
-						bool bIsTape = (strExt == ".t88") || (strExt == ".cmt");
-						if (!bIsTape) {
-							if ((nMods & SDL_KMOD_SHIFT) != 0) {
-								nTargetDrive = 1;
-								bAutoAssign = false;
-							} else if ((nMods & (SDL_KMOD_CTRL | SDL_KMOD_GUI)) != 0) {
-								nTargetDrive = 0;
-								bAutoAssign = false;
-							}
-						}
-						AddMediaImage(evt.drop.data, nTargetDrive, bAutoAssign);
-						UpdateWindowTitle(pWindow, bCoreReady, bPauseEmulation);
+						vDroppedFiles.push_back(evt.drop.data);
 					}
+				} else if ((evt.type == SDL_EVENT_DROP_COMPLETE) && !vDroppedFiles.empty()) {
+					// Shift+drop mounts from drive 2, otherwise from drive 1.
+					bool bShift = (SDL_GetModState() & SDL_KMOD_SHIFT) != 0;
+					HandleDroppedMedia(vDroppedFiles, bShift? 1: 0);
+					vDroppedFiles.clear();
+					UpdateWindowTitle(pWindow, bCoreReady, bPauseEmulation);
 				}
 				if ((evt.type == SDL_EVENT_KEY_DOWN) && !evt.key.repeat) {
 					bool bCtrl = (evt.key.mod & SDL_KMOD_CTRL) != 0;
@@ -4369,8 +4420,8 @@ int main(int argc, char** argv) {
 					}
 					ImGui::Separator();
 					ImGui::TextUnformatted("Shortcuts: Ctrl+R Reset, Ctrl+P Pause, Ctrl+1/2 Eject, Ctrl+Enter Fullscreen");
-					ImGui::TextUnformatted("Drag & drop D88/T88/CMT into the window to load.");
-					ImGui::TextUnformatted("  (Shift+drop = Drive 2, Cmd/Ctrl+drop = Drive 1, otherwise auto.)");
+					ImGui::TextUnformatted("Drag & drop D88 into the window to mount it from Drive 1 and reset.");
+					ImGui::TextUnformatted("  (Shift+drop = Drive 2 without reset. T88/CMT is loaded without reset.)");
 #endif
 				}
 				ImGui::End();

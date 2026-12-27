@@ -172,7 +172,7 @@ Add these for the modes or features you use.
 ## Basic Controls
 
 - Open disks and tapes with `Media -> Open Media...`.
-- Drag `D88`, `T88`, or `CMT` files onto the window to load them.
+- Drag `D88` files onto the window to mount them starting from Drive 1 and reset the machine. `T88` / `CMT` files are loaded without a reset.
 - Change BASIC mode, CPU clock, drive count, and other options in `System -> Environment Settings...`.
 - Open the separate debugger with `Debug -> Debug Window...`.
 
@@ -184,7 +184,7 @@ Common shortcuts:
 - `Ctrl+1` / `Ctrl+2`: Eject Drive 1 / 2
 - `Ctrl+Enter`: Toggle fullscreen
 
-Use `Shift+drop` to target Drive 2. On macOS, use `Cmd+Ctrl+drop` to prioritize Drive 1.
+Use `Shift+drop` to mount to Drive 2 without a reset (for swapping disks).
 
 ## Building from Source
 
