@@ -39,6 +39,16 @@
 #include <time.h>
 #include <sys/stat.h>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 #ifdef X88000_SDL3_HAS_CORE
 
 namespace {
@@ -2968,6 +2978,18 @@ bool AddMediaImage(
 	return MountDiskFileImages(fstrFileName, nStartImageIndex, nImageCount, nDrive) > 0;
 }
 
+// Whether Shift is held at the time of a drop. On Windows the drag source
+// keeps the keyboard focus, so SDL's modifier state misses the key.
+bool IsShiftHeldForDrop()
+{
+#ifdef _WIN32
+	if ((GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0) {
+		return true;
+	}
+#endif
+	return (SDL_GetModState() & SDL_KMOD_SHIFT) != 0;
+}
+
 // Handle one drag & drop operation. Disk images are mounted to consecutive
 // drives from nFirstDrive; files that don't fit are only added to the disk list.
 // Mounting to drive 1 also resets the machine so that it boots from the disk.
@@ -3841,7 +3863,7 @@ int main(int argc, char** argv) {
 					}
 				} else if ((evt.type == SDL_EVENT_DROP_COMPLETE) && !vDroppedFiles.empty()) {
 					// Shift+drop mounts from drive 2, otherwise from drive 1.
-					bool bShift = (SDL_GetModState() & SDL_KMOD_SHIFT) != 0;
+					bool bShift = IsShiftHeldForDrop();
 					HandleDroppedMedia(vDroppedFiles, bShift? 1: 0);
 					vDroppedFiles.clear();
 					UpdateWindowTitle(pWindow, bCoreReady, bPauseEmulation);
