@@ -194,7 +194,7 @@ sudo dnf install ./X88000M-<version>-linux-x86_64.rpm
   - macOS: Xcode (Apple Clang)
   - Windows: Visual Studio 2026 (MSVC)。Visual Studio Installer で「C++ によるデスクトップ開発」と「Windows 用 C++ CMake ツール」をインストール
 
-SDL3 と Dear ImGui はデフォルトで自動取得されます (`X88000M_FETCH_SDL3=ON`, `X88000M_FETCH_IMGUI=ON`)。
+Dear ImGui はデフォルトで自動取得されます (`X88000M_FETCH_IMGUI=ON`)。SDL3 は macOS / Windows ではデフォルトで自動取得されますが (`X88000M_FETCH_SDL3=ON`)、Linux ではデフォルトで pkg-config の `sdl3` を使います。
 
 ### macOS
 
@@ -241,7 +241,7 @@ sudo apt install build-essential cmake ninja-build pkg-config \
     libdecor-0-dev libxtst-dev libibus-1.0-dev libdrm-dev
 
 # ビルド
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DX88000M_FETCH_SDL3=ON
 cmake --build build --target X88000M --parallel
 ```
 

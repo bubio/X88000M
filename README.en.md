@@ -195,7 +195,7 @@ Use `Shift+drop` to mount to Drive 2 without a reset (for swapping disks).
   - macOS: Xcode (Apple Clang)
   - Windows: Visual Studio 2026 (MSVC). Install “Desktop development with C++” and “C++ CMake tools for Windows” using Visual Studio Installer.
 
-SDL3 and Dear ImGui are fetched automatically by default (`X88000M_FETCH_SDL3=ON`, `X88000M_FETCH_IMGUI=ON`).
+Dear ImGui is fetched automatically by default (`X88000M_FETCH_IMGUI=ON`). SDL3 is fetched automatically by default on macOS and Windows (`X88000M_FETCH_SDL3=ON`), while Linux uses the `sdl3` pkg-config module by default.
 
 ### macOS
 
@@ -243,7 +243,7 @@ sudo apt install build-essential cmake ninja-build pkg-config \
     libdecor-0-dev libxtst-dev libibus-1.0-dev libdrm-dev
 
 # Build
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DX88000M_FETCH_SDL3=ON
 cmake --build build --target X88000M --parallel
 ```
 
