@@ -540,7 +540,9 @@ void CPC88Opna::SaveSsgState(SSsgState& state) {
 void CPC88Opna::ResetSsgState(SSsgState& state) {
 	state.nTickAccumX16 = 0;
 	for (int n = 0; n < SSG_CHANNEL_COUNT; n++) {
-		state.anTonePeriod[n] = 1;
+		// Match the cleared $00-$05 mirror. Seena raises the volume without
+		// ever writing a period; starting at 1 aliased into a 7.3 kHz tone.
+		state.anTonePeriod[n] = 0;
 		state.anToneCounter[n] = 1;
 		state.anToneState[n] = 0;
 		state.anVolume[n] = 0;
