@@ -370,6 +370,7 @@ void CPC88::Initialize() {
 	Opna().SetSystemFileOpenCallback(SysFileOpen);
 	Ppi().SetATNActivateCallback(PpiATNActivate);
 	Fdc().SetIntVectChangeCallback(IntVectChangeSub);
+	Fdc().SetTrackExpandCallback(FdcTrackExpand);
 	Pcg().SetCurTextFontRomGetCallback(PcgCurTextFontRomGet);
 	Z80Main().Initialize();
 	Z80Sub().Initialize();
@@ -559,6 +560,14 @@ void CPC88::PpiATNActivate() {
 	if (Z80Sub().IsFreezeCPU()) {
 		Z80Sub().SetFreezeCPU(false);
 	}
+}
+
+// FDC:track expand
+
+bool CPC88::FdcTrackExpand(
+	CDiskImage* pDiskImage, int nTrack, uint32_t dwTrackSize)
+{
+	return m_dicDisks.ExpandTrack(pDiskImage, nTrack, dwTrackSize);
 }
 
 // PCG:current text font ROM get

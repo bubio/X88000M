@@ -68,6 +68,8 @@ public:
 	CDiskImage* GetDiskImage(int nIndex);
 	// get index of disk image
 	int GetDiskImageIndex(CDiskImage* pDiskImage);
+	// expand track of disk image
+	bool ExpandTrack(CDiskImage* pDiskImage, int nTrack, uint32_t dwTrackSize);
 };
 
 #endif // DiskImageCollection_DEFINED

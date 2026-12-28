@@ -111,3 +111,16 @@ int CDiskImageCollection::GetDiskImageIndex(CDiskImage* pDiskImage) {
 	}
 	return nIndex;
 }
+
+// expand track of disk image
+
+bool CDiskImageCollection::ExpandTrack(
+	CDiskImage* pDiskImage, int nTrack, uint32_t dwTrackSize)
+{
+	for (iterator itImageFile = begin(); itImageFile != end(); itImageFile++) {
+		if ((*itImageFile).GetFileID() == pDiskImage->GetFileID()) {
+			return (*itImageFile).ExpandTrack(pDiskImage, nTrack, dwTrackSize);
+		}
+	}
+	return false;
+}

@@ -85,15 +85,17 @@ public:
 	int GetDiskType() const {
 		return m_nDiskType;
 	}
+	// get track count
+	int GetTrackCount() const {
+		return m_nTrackCount;
+	}
 	// get disk size
 	uint32_t GetDiskSize() const {
 		return m_dwDiskSize;
 	}
-	// offset top pointer of disk image
-	void OffsetDiskImagePtr(int nOffset) {
-		if (m_pbtDiskImage != NULL) {
-			m_pbtDiskImage += nOffset;
-		}
+	// rebase top pointer of disk image(the header is not read)
+	void RebaseDiskImagePtr(uint8_t* pbtDiskImage) {
+		m_pbtDiskImage = pbtDiskImage;
 	}
 	// get top pointer of track image
 	uint8_t* GetTrackImagePtr(int nTrack) {
@@ -129,6 +131,10 @@ public:
 	uint32_t SetDiskImagePtr(uint8_t* pbtDiskImage, uint32_t dwMaxSize);
 	// set write protected
 	void SetWriteProtect(bool bProtected);
+	// get offset of the end of track
+	uint32_t GetTrackEndOffset(int nTrack) const;
+	// expand track in the image header
+	void ExpandTrackHeader(int nTrack, uint32_t dwExpandSize);
 };
 
 #endif // DiskImage_DEFINED

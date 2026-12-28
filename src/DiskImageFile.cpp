@@ -26,6 +26,11 @@ CDiskImageFile::DiskImageFileOpenCallback
 CDiskImageFile::DiskImageFileCloseCallback
 	CDiskImageFile::m_pDiskImageFileCloseCallback = NULL;
 
+// file expand callback function
+
+CDiskImageFile::DiskImageFileExpandCallback
+	CDiskImageFile::m_pDiskImageFileExpandCallback = NULL;
+
 ////////////////////////////////////////////////////////////
 // create & destroy
 
@@ -130,4 +135,66 @@ int CDiskImageFile::GetDiskImageIndex(CDiskImage* pDiskImage) {
 		nIndex = -1;
 	}
 	return nIndex;
+}
+
+// expand track of disk image
+//
+//     The area is inserted into the file, so the following tracks and disk
+//     images move. The buffer may move too.
+//
+//     pDiskImage
+//         disk image
+//     nTrack
+//         track number
+//     dwTrackSize
+//         required track size
+//     return
+//         true if the track has the required size
+
+bool CDiskImageFile::ExpandTrack(
+	CDiskImage* pDiskImage, int nTrack, uint32_t dwTrackSize)
+{
+	if ((GetDiskImageIndex(pDiskImage) < 0) ||
+		(nTrack < 0) || (nTrack >= pDiskImage->GetTrackCount()))
+	{
+		return false;
+	}
+	uint32_t dwOldTrackSize = pDiskImage->GetTrackSize(nTrack);
+	if (dwOldTrackSize >= dwTrackSize) {
+		return true;
+	}
+	if (m_pDiskImageFileExpandCallback == NULL) {
+		return false;
+	}
+	uint32_t dwExpandSize = dwTrackSize-dwOldTrackSize;
+	uint32_t dwInsertOfs =
+		(uint32_t)(pDiskImage->GetDiskImagePtr()-m_pbtData)+
+		pDiskImage->GetTrackEndOffset(nTrack);
+	uint32_t dwOldSize = m_dwSize;
+	uint8_t* pbtData = m_pbtData;
+	if (m_pDiskImageFileExpandCallback(pbtData, dwOldSize+dwExpandSize) !=
+			ERR_NOERROR)
+	{
+		return false;
+	}
+	m_pbtData = pbtData;
+	m_dwSize = dwOldSize+dwExpandSize;
+	memmove(
+		m_pbtData+dwInsertOfs+dwExpandSize,
+		m_pbtData+dwInsertOfs,
+		dwOldSize-dwInsertOfs);
+	memset(m_pbtData+dwInsertOfs, 0x00, dwExpandSize);
+	uint8_t* pbtImage = m_pbtData;
+	uint32_t dwLeft = m_dwSize;
+	for (iterator itImage = begin(); itImage != end(); itImage++) {
+		if (&(*itImage) == pDiskImage) {
+			// The header is in front of the inserted area.
+			pDiskImage->RebaseDiskImagePtr(pbtImage);
+			pDiskImage->ExpandTrackHeader(nTrack, dwExpandSize);
+		}
+		uint32_t dwImageSize = (*itImage).SetDiskImagePtr(pbtImage, dwLeft);
+		pbtImage += dwImageSize;
+		dwLeft -= dwImageSize;
+	}
+	return pDiskImage->GetTrackSize(nTrack) >= dwTrackSize;
 }

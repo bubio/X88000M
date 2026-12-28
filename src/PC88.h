@@ -432,6 +432,9 @@ public:
 	static void IntVectChangeSub();
 	// PPI:ATN activate
 	static void PpiATNActivate();
+	// FDC:track expand
+	static bool FdcTrackExpand(
+		CDiskImage* pDiskImage, int nTrack, uint32_t dwTrackSize);
 	// PCG:current text font ROM get
 	static uint8_t PcgCurTextFontRomGet(int nAddress);
 	// execute main CPU 1 OP code

@@ -28,6 +28,9 @@ public:
 		uint8_t*& pbtData, uint32_t& dwSize);
 	// type of file close callback function
 	typedef int (*DiskImageFileCloseCallback)(uint8_t* pbtData);
+	// type of file expand callback function
+	typedef int (*DiskImageFileExpandCallback)(
+		uint8_t*& pbtData, uint32_t dwSize);
 
 // enum
 public:
@@ -62,6 +65,8 @@ protected:
 	static DiskImageFileOpenCallback m_pDiskImageFileOpenCallback;
 	// file close callback function
 	static DiskImageFileCloseCallback m_pDiskImageFileCloseCallback;
+	// file expand callback function
+	static DiskImageFileExpandCallback m_pDiskImageFileExpandCallback;
 
 public:
 	// get file id
@@ -91,6 +96,12 @@ public:
 		DiskImageFileCloseCallback pDiskImageFileCloseCallback)
 	{
 		m_pDiskImageFileCloseCallback = pDiskImageFileCloseCallback;
+	}
+	// set file expand callback function
+	static void SetDiskImageFileExpandCallback(
+		DiskImageFileExpandCallback pDiskImageFileExpandCallback)
+	{
+		m_pDiskImageFileExpandCallback = pDiskImageFileExpandCallback;
 	}
 
 // STL
@@ -138,6 +149,8 @@ public:
 public:
 	// get index of disk image
 	int GetDiskImageIndex(CDiskImage* pDiskImage);
+	// expand track of disk image
+	bool ExpandTrack(CDiskImage* pDiskImage, int nTrack, uint32_t dwTrackSize);
 };
 
 #endif // DiskImageFile_DEFINED

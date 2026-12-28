@@ -24,6 +24,9 @@ class CPC88Fdc {
 public:
 	// type of interrupt vector change callback function
 	typedef void (*IntVectChangeCallback)();
+	// type of track expand callback function
+	typedef bool (*TrackExpandCallback)(
+		CDiskImage* pDiskImage, int nTrack, uint32_t dwTrackSize);
 
 // enum
 protected:
@@ -168,6 +171,7 @@ public:
 	// FDC information
 	enum {
 		DRIVE_MAX = 4,
+		SECTOR_COUNT_MAX = 32,
 		INTERRUPT_DELAY = 50
 	};
 
@@ -380,6 +384,8 @@ protected:
 
 	// interrupt vector change callback function
 	static IntVectChangeCallback m_pIntVectChangeCallback;
+	// track expand callback function
+	static TrackExpandCallback m_pTrackExpandCallback;
 
 public:
 	// get drive count
@@ -437,6 +443,12 @@ public:
 		IntVectChangeCallback pIntVectChangeCallback)
 	{
 		m_pIntVectChangeCallback = pIntVectChangeCallback;
+	}
+	// set track expand callback function
+	static void SetTrackExpandCallback(
+		TrackExpandCallback pTrackExpandCallback)
+	{
+		m_pTrackExpandCallback = pTrackExpandCallback;
 	}
 
 // create & destroy
