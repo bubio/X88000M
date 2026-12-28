@@ -143,3 +143,39 @@ void CDiskImage::SetWriteProtect(bool bProtected) {
 		m_pbtDiskImage[17+9] = uint8_t(m_bWriteProtected? 0x10: 0x00);
 	}
 }
+
+// get offset of the end of track
+//
+//     An unformatted track has no area. It ends where it would start,
+//     because the tracks are stored in ascending order.
+
+uint32_t CDiskImage::GetTrackEndOffset(int nTrack) const {
+	for (int nNext = nTrack+1; nNext < m_nTrackCount; nNext++) {
+		if (m_adwTrackOffset[nNext] != 0) {
+			return m_adwTrackOffset[nNext];
+		}
+	}
+	return m_dwDiskSize;
+}
+
+// expand track in the image header
+//
+//     Only the header is rewritten. The caller has to move the data behind
+//     the track, and then call SetDiskImagePtr() to read the header again.
+
+void CDiskImage::ExpandTrackHeader(int nTrack, uint32_t dwExpandSize) {
+	if (m_adwTrackOffset[nTrack] == 0) {
+		m_adwTrackOffset[nTrack] = GetTrackEndOffset(nTrack);
+	}
+	for (int nNext = nTrack+1; nNext < m_nTrackCount; nNext++) {
+		if (m_adwTrackOffset[nNext] != 0) {
+			m_adwTrackOffset[nNext] += dwExpandSize;
+		}
+	}
+	m_dwDiskSize += dwExpandSize;
+	UGptr gptr = m_pbtDiskImage+17+9+1+1;
+	gptr << m_dwDiskSize;
+	for (int nTrack2 = 0; nTrack2 < m_nTrackCount; nTrack2++) {
+		gptr << m_adwTrackOffset[nTrack2];
+	}
+}

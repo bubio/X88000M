@@ -240,6 +240,10 @@ int CPC88Fdc::m_nInterruptWait;
 
 CPC88Fdc::IntVectChangeCallback CPC88Fdc::m_pIntVectChangeCallback;
 
+// track expand callback function
+
+CPC88Fdc::TrackExpandCallback CPC88Fdc::m_pTrackExpandCallback;
+
 ////////////////////////////////////////////////////////////
 // create & destroy
 
@@ -251,6 +255,7 @@ CPC88Fdc::CPC88Fdc() {
 		m_apDiskImage[nDrive] = NULL;
 	}
 	m_pIntVectChangeCallback = NULL;
+	m_pTrackExpandCallback = NULL;
 }
 
 // destructor
@@ -335,7 +340,7 @@ bool CPC88Fdc::InitTrackInfo(int nDrive) {
 				uint8_t btMFM, btDAM;
 				uint16_t wSectorCount;
 				gptr >> wSectorCount >> btMFM >> btDAM;
-				if ((wSectorCount > 0) && (wSectorCount <= 32) &&
+				if ((wSectorCount > 0) && (wSectorCount <= SECTOR_COUNT_MAX) &&
 					((btMFM == 0x00) || (btMFM == 0x40)) &&
 					((btDAM == 0x00) || (btDAM == 0x10)))
 				{
@@ -753,16 +758,22 @@ bool CPC88Fdc::FormatTrack(int nSC, int nD) {
 	if ((m_nExecN >= 0x00) && (m_nExecN <= 0x06)) {
 		wSectorSize = (uint16_t)(128 << m_nExecN);
 	}
-	uint32_t dwTrackSize = m_apDiskImage[m_nExecDrive]->GetTrackSize(nTrack);
-	if ((wSectorCount <= 0) ||
+	// An unformatted track has no area in the image, and a track formatted
+	// with less data may have too little.
+	uint32_t dwFormatSize = (uint32_t)((16+wSectorSize)*wSectorCount);
+	if ((wSectorCount <= 0) || (wSectorCount > SECTOR_COUNT_MAX) ||
 		(wSectorSize <= 0) ||
-		((uint32_t)((16+wSectorSize)*wSectorCount) > dwTrackSize))
+		((dwFormatSize > m_apDiskImage[m_nExecDrive]->GetTrackSize(nTrack)) &&
+			((m_pTrackExpandCallback == NULL) ||
+				!m_pTrackExpandCallback(
+					m_apDiskImage[m_nExecDrive], nTrack, dwFormatSize))))
 	{
 		BuildST0(m_nExecDrive, false, ST0_INT_CODE_AT);
 		BuildST1(false, true, false, false, false);
 		BuildST2(false, false, false, false, false, false, false);
 		return false;
 	}
+	uint32_t dwTrackSize = m_apDiskImage[m_nExecDrive]->GetTrackSize(nTrack);
 	UGptr gptr = m_apDiskImage[m_nExecDrive]->GetTrackImagePtr(nTrack);
 	memset(gptr.m_pByte, 0x00, dwTrackSize);
 	uint8_t btC = 0xFF, btH = 0xFF, btR = 0xFF, btN = 0xFF,

@@ -81,6 +81,8 @@ public:
 	// create
 	int Create(
 		const std::string& fstrFileName, bool bReadOnly);
+	// expand
+	int Expand(uint32_t dwSize);
 	// destroy
 	int Destroy() const;
 	// flush data

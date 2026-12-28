@@ -2825,6 +2825,24 @@ int CloseDiskImageFile(uint8_t* pbtData)
 	return nResult;
 }
 
+int ExpandDiskImageFile(uint8_t*& pbtData, uint32_t dwSize)
+{
+	std::set<CX88DiskImageMemory>::iterator itInfo =
+		g_setDiskImageMemory.find(CX88DiskImageMemory(pbtData));
+	if (itInfo == g_setDiskImageMemory.end()) {
+		return CDiskImageFile::ERR_ERROR;
+	}
+	CX88DiskImageMemory dim = *itInfo;
+	int nResult = dim.Expand(dwSize);
+	if (nResult == CDiskImageFile::ERR_NOERROR) {
+		// The set is ordered by the address, which may have changed.
+		g_setDiskImageMemory.erase(itInfo);
+		g_setDiskImageMemory.insert(dim);
+		pbtData = dim.GetData();
+	}
+	return nResult;
+}
+
 bool MountDiskImageByIndex(int nDrive, int nDiskImageIndex)
 {
 	if ((nDrive < 0) || (nDrive >= CPC88::Fdc().GetDriveCount())) {
@@ -3306,6 +3324,7 @@ bool InitializeCore()
 	CPC88::SetSysFileOpenCallback(OpenSystemFileFromDirs);
 	CDiskImageFile::SetDiskImageFileOpenCallback(OpenDiskImageFile);
 	CDiskImageFile::SetDiskImageFileCloseCallback(CloseDiskImageFile);
+	CDiskImageFile::SetDiskImageFileExpandCallback(ExpandDiskImageFile);
 	CPC88::Z80Main().SetIntVectChangeCallback(OnCoreIntVectChanged);
 	CPC88::Z80Main().SetBeepOutputCallback(OnCoreBeepOutput);
 	CPC88::Pcg().SetPcgSoundOutputCallback(OnCorePcgOutput);

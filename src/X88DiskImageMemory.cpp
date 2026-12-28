@@ -289,6 +289,74 @@ int CX88DiskImageMemory::Create(
 	return nResult;
 }
 
+// expand
+//
+//     On success the memory may have moved. On failure nothing changes.
+
+int CX88DiskImageMemory::Expand(uint32_t dwSize) {
+	if ((m_pbtData == NULL) || (dwSize < m_dwSize)) {
+		return CDiskImageFile::ERR_ERROR;
+	}
+
+#ifdef X88_PLATFORM_WINDOWS
+
+	if (m_hFileMap != NULL) {
+		// Creating a mapping larger than the file extends the file.
+		HANDLE hFileMap = CreateFileMapping(
+			m_hFile,
+			NULL, PAGE_READWRITE, 0, dwSize,
+			NULL);
+		if (hFileMap == NULL) {
+			return CDiskImageFile::ERR_IOERROR;
+		}
+		uint8_t* pbtData = (uint8_t*)MapViewOfFile(
+			hFileMap,
+			FILE_MAP_WRITE, 0, 0, dwSize);
+		if (pbtData == NULL) {
+			CloseHandle(hFileMap);
+			return CDiskImageFile::ERR_FEWMEMORY;
+		}
+		UnmapViewOfFile(m_pbtData);
+		CloseHandle(m_hFileMap);
+		m_hFileMap = hFileMap;
+		m_pbtData = pbtData;
+		m_dwSize = dwSize;
+		return CDiskImageFile::ERR_NOERROR;
+	}
+
+#elif defined(X88_PLATFORM_UNIX)
+
+	if (m_bMemoryMappedFile) {
+		if (ftruncate(m_nFile, dwSize) == -1) {
+			return CDiskImageFile::ERR_IOERROR;
+		}
+		void* pvData = mmap(
+			NULL, dwSize,
+			PROT_READ | PROT_WRITE, MAP_SHARED,
+			m_nFile, 0);
+		if (pvData == MAP_FAILED) {
+			if (ftruncate(m_nFile, m_dwSize) == -1) {
+				// The file keeps zeros at the end, which are ignored.
+			}
+			return CDiskImageFile::ERR_FEWMEMORY;
+		}
+		munmap((caddr_t)m_pbtData, m_dwSize);
+		m_pbtData = (uint8_t*)pvData;
+		m_dwSize = dwSize;
+		return CDiskImageFile::ERR_NOERROR;
+	}
+
+#endif // X88_PLATFORM
+
+	uint8_t* pbtData = (uint8_t*)realloc(m_pbtData, dwSize);
+	if (pbtData == NULL) {
+		return CDiskImageFile::ERR_FEWMEMORY;
+	}
+	m_pbtData = pbtData;
+	m_dwSize = dwSize;
+	return CDiskImageFile::ERR_NOERROR;
+}
+
 // destroy
 
 int CX88DiskImageMemory::Destroy() const {
